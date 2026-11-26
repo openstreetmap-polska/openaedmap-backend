@@ -9,6 +9,8 @@ from config import (
     TILE_COUNTRIES_CACHE_STALE,
     TILE_COUNTRIES_MAX_Z,
     TILE_MAX_Z,
+    TILE_MID_CACHE_CDN_MAX_AGE,
+    TILE_MID_MAX_Z,
     TILE_MIN_Z,
 )
 from middlewares.cache_control_middleware import make_cache_control
@@ -29,20 +31,28 @@ async def get_tile(
 ):
     if x >= 2**z or y >= 2**z:
         raise HTTPException(422, 'Tile coordinates are outside the map')
+    cdn_cache_control: str | None = None
     if z <= TILE_COUNTRIES_MAX_Z:
         ttl = TILE_COUNTRIES_CACHE_MAX_AGE
         stale = TILE_COUNTRIES_CACHE_STALE
-        cache_control = make_cache_control(TILE_COUNTRIES_CACHE_MAX_AGE, TILE_COUNTRIES_CACHE_STALE)
+        cache_control = make_cache_control(TILE_COUNTRIES_CACHE_MAX_AGE, TILE_COUNTRIES_CACHE_STALE, no_transform=True)
+    elif z <= TILE_MID_MAX_Z:
+        ttl = TILE_MID_CACHE_CDN_MAX_AGE
+        stale = TILE_AEDS_CACHE_STALE
+        cache_control = make_cache_control(DEFAULT_CACHE_MAX_AGE, TILE_AEDS_CACHE_STALE, no_transform=True)
+        cdn_cache_control = make_cache_control(TILE_MID_CACHE_CDN_MAX_AGE, TILE_AEDS_CACHE_STALE)
     else:
         ttl = DEFAULT_CACHE_MAX_AGE
         stale = TILE_AEDS_CACHE_STALE
-        cache_control = make_cache_control(DEFAULT_CACHE_MAX_AGE, TILE_AEDS_CACHE_STALE)
+        cache_control = make_cache_control(DEFAULT_CACHE_MAX_AGE, TILE_AEDS_CACHE_STALE, no_transform=True)
 
     async def build() -> Payload:
-        return Payload.create(await TileService.get_tile(z, x, y), 'application/vnd.mapbox-vector-tile')
+        return await TileService.get_tile_payload(z, x, y)
 
     payload = await byte_cache.get(TileKey(z, x, y), build, ttl=ttl.total_seconds(), stale=stale.total_seconds())
     # Prevent the CDN from decompressing vector tiles.
     response = payload_response(request, payload)
-    response.headers['Cache-Control'] = cache_control + ', no-transform'
+    response.headers['Cache-Control'] = cache_control
+    if cdn_cache_control is not None:
+        response.headers['Cloudflare-CDN-Cache-Control'] = cdn_cache_control
     return response

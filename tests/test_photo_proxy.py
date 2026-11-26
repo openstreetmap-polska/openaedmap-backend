@@ -26,9 +26,10 @@ REQUEST_INFO = aiohttp.RequestInfo(URL(IMAGE_URL), 'GET', CIMultiDictProxy(CIMul
 async def _proxy_client(handler: Callable[..., CallbackResult], *, middlewares=()) -> AsyncGenerator[httpx.AsyncClient]:
     from api.v1 import photos
     from middlewares.cache_control_middleware import CacheControlMiddleware
-    from services.byte_cache import byte_cache
+    from services.byte_cache import byte_cache, image_cache
 
     byte_cache.invalidate(lambda _: True)
+    image_cache.invalidate(lambda _: True)
     app = FastAPI()
     app.include_router(photos.router, prefix='/api/v1')
     app.add_middleware(CacheControlMiddleware)
@@ -38,6 +39,7 @@ async def _proxy_client(handler: Callable[..., CallbackResult], *, middlewares=(
             try:
                 yield client
             finally:
+                await image_cache.close()
                 await byte_cache.close()
 
 
@@ -113,7 +115,33 @@ async def test_valid_images_preserve_bytes_and_cache_policy(path):
     assert response.status_code == 200
     assert response.content == image
     assert response.headers['content-type'] == 'image/png'
-    assert response.headers['cache-control'].startswith('public,')
+    assert response.headers['cache-control'] == (
+        'public, max-age=604800, stale-while-revalidate=604800, stale-if-error=604800'
+    )
+    assert 'vary' not in response.headers
+
+
+@pytest.mark.asyncio
+async def test_proxied_images_use_isolated_image_cache_with_stale_refresh():
+    from models.payload import Payload, TileKey
+    from services.byte_cache import byte_cache, image_cache
+
+    buffer = BytesIO()
+    Image.new('RGB', (2, 2), color=(31, 92, 173)).save(buffer, format='PNG')
+    image = buffer.getvalue()
+
+    def handler(url, **kwargs):
+        return CallbackResult(status=200, body=image, headers={'Content-Type': 'image/png'})
+
+    async with _proxy_client(handler) as client:
+        tile_payload = Payload.create(b'tile-bytes', 'application/vnd.mapbox-vector-tile')
+        await byte_cache.get(TileKey(10, 1, 2), lambda: asyncio.sleep(0, result=tile_payload), ttl=60)
+        response = await client.get(DIRECT_PATH)
+        assert response.status_code == 200
+        assert len(image_cache.entries) == 1
+        assert list(byte_cache.entries) == [TileKey(10, 1, 2)]
+        entry = next(iter(image_cache.entries.values()))
+        assert entry.stale_until > entry.fresh_until
 
 
 @pytest.mark.asyncio
@@ -170,7 +198,7 @@ async def test_commons_missing_image_metadata_returns_not_found(metadata):
 async def _stream_client(monkeypatch, *, stall, read_timeout=None):
     import http_client
     from api.v1.photos import router
-    from services.byte_cache import byte_cache
+    from services.byte_cache import image_cache
 
     sent, closed = asyncio.Event(), asyncio.Event()
 
@@ -187,7 +215,7 @@ async def _stream_client(monkeypatch, *, stall, read_timeout=None):
             await writer.wait_closed()
             closed.set()
 
-    byte_cache.invalidate(lambda _: True)
+    image_cache.invalidate(lambda _: True)
     app = FastAPI()
     app.include_router(router, prefix='/api/v1')
     async with (
@@ -203,7 +231,7 @@ async def _stream_client(monkeypatch, *, stall, read_timeout=None):
                 try:
                     yield client, f'/api/v1/photos/proxy/direct/{quote_plus(url)}', sent, closed
                 finally:
-                    await byte_cache.close()
+                    await image_cache.close()
 
 
 @pytest.mark.asyncio

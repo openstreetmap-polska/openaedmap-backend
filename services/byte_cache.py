@@ -7,7 +7,7 @@ from time import monotonic
 
 from fastapi import HTTPException
 
-from config import RESPONSE_CACHE_BYTES
+from config import IMAGE_CACHE_BYTES, RESPONSE_CACHE_BYTES
 from models.payload import CacheKey, Payload
 
 
@@ -110,7 +110,7 @@ class ByteCache:
                 job.task.cancel()
 
     def _store(self, key: CacheKey, value: Payload, ttl: float, stale: float) -> None:
-        size = len(value.content) + len(repr(key).encode()) + len(value.content_type) + 256
+        size = value.byte_size + len(repr(key).encode()) + len(value.content_type) + 256
         if size > self.max_bytes or ttl + stale <= 0:
             return
         if previous := self.entries.pop(key, None):
@@ -141,3 +141,4 @@ class ByteCache:
 
 
 byte_cache = ByteCache()
+image_cache = ByteCache(max_bytes=IMAGE_CACHE_BYTES)

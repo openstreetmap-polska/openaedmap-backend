@@ -12,7 +12,7 @@ from sklearn.cluster import Birch
 from config import TILE_COUNTRIES_MAX_Z, TILE_MAX_Z, TILE_MIN_Z
 from db import connection
 from models.map_change import MapChange
-from models.payload import TileKey
+from models.payload import CountryNamesKey, Payload, TileKey
 from services.byte_cache import byte_cache
 from utils import run_blocking
 
@@ -21,6 +21,9 @@ _AEDS = (_SQL / 'tile_aeds.sql').read_text()
 _COUNTRIES = (_SQL / 'tile_countries.sql').read_text()
 _EMPTY_AEDS = bytes.fromhex('1a150a0e646566696272696c6c61746f72732880207802')
 _EMPTY_COUNTRIES = bytes.fromhex('1a100a09636f756e74726965732880207802')
+_EMPTY_COUNTRY_TILE = _EMPTY_COUNTRIES + _EMPTY_AEDS
+EMPTY_AEDS_PAYLOAD = Payload.constant(_EMPTY_AEDS, 'application/vnd.mapbox-vector-tile')
+EMPTY_COUNTRY_TILE_PAYLOAD = Payload.constant(_EMPTY_COUNTRY_TILE, 'application/vnd.mapbox-vector-tile')
 _cluster_slot = Semaphore(1)
 _ACCESS_TIERS = {'yes': 0, 'permissive': 1, 'customers': 2, '': 3, 'unknown': 3, 'private': 4, 'no': 5}
 
@@ -43,7 +46,7 @@ class _Feature(NamedTuple):
 class TileService:
     @staticmethod
     def invalidate_all() -> None:
-        byte_cache.invalidate(lambda key: isinstance(key, TileKey), stale=True)
+        byte_cache.invalidate(lambda key: isinstance(key, (TileKey, CountryNamesKey)), stale=True)
 
     @staticmethod
     def invalidate(changes: Iterable[MapChange]) -> None:
@@ -68,10 +71,24 @@ class TileService:
         if affected or counts_changed:
             byte_cache.invalidate(
                 lambda key: (
-                    isinstance(key, TileKey) and (key in affected or (counts_changed and key.z <= TILE_COUNTRIES_MAX_Z))
+                    (
+                        isinstance(key, TileKey)
+                        and (key in affected or (counts_changed and key.z <= TILE_COUNTRIES_MAX_Z))
+                    )
+                    or (counts_changed and isinstance(key, CountryNamesKey))
                 ),
                 stale=True,
             )
+
+    @staticmethod
+    @trace
+    async def get_tile_payload(z: int, x: int, y: int) -> Payload:
+        content = await TileService.get_tile(z, x, y)
+        if content == _EMPTY_AEDS:
+            return EMPTY_AEDS_PAYLOAD
+        if content == _EMPTY_COUNTRY_TILE:
+            return EMPTY_COUNTRY_TILE_PAYLOAD
+        return await Payload.create_async(content, 'application/vnd.mapbox-vector-tile')
 
     @staticmethod
     @trace

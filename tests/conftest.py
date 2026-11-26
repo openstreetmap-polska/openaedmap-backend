@@ -56,12 +56,20 @@ async def http_session(application_config):
 @pytest_asyncio.fixture(loop_scope='session')
 async def database(postgres_pool):
     from db import connection
-    from services.byte_cache import byte_cache
+    from services.byte_cache import byte_cache, image_cache
+    from services.country_service import CountryService
+    from services.export_service import exports
 
     byte_cache.invalidate(lambda _: True)
+    image_cache.invalidate(lambda _: True)
+    CountryService.invalidate_cache()
+    await exports.close()
     async with connection() as conn:
         await conn.execute("""
             TRUNCATE aed, country, country_tile, country_count, photo_report, photo, state;
             UPDATE map_revision SET revision = 0, country_revision = 0, feature_count = 0
         """)
-    yield
+    try:
+        yield
+    finally:
+        await exports.close()

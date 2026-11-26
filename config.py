@@ -17,6 +17,7 @@ LOG_LEVEL = 'DEBUG'
 
 POSTGRES_URL = 'postgresql://postgres@/postgres?host=/tmp/openaedmap-postgres'
 RESPONSE_CACHE_BYTES = int(os.getenv('RESPONSE_CACHE_BYTES', str(32 * 1024 * 1024)))
+IMAGE_CACHE_BYTES = int(os.getenv('IMAGE_CACHE_BYTES', str(16 * 1024 * 1024)))
 
 DEFAULT_CACHE_MAX_AGE = timedelta(minutes=1)
 
@@ -30,6 +31,8 @@ PLANET_DIFF_TIMEOUT = timedelta(minutes=5)
 TILE_COUNTRIES_CACHE_MAX_AGE = timedelta(hours=4)
 TILE_COUNTRIES_CACHE_STALE = timedelta(days=7)
 TILE_AEDS_CACHE_STALE = timedelta(days=3)
+TILE_MID_CACHE_CDN_MAX_AGE = timedelta(minutes=5)
+TILE_MID_MAX_Z = 12
 
 TILE_COUNTRIES_MAX_Z = 5
 TILE_MIN_Z = 3

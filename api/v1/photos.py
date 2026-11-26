@@ -3,6 +3,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
+from hashlib import blake2b
 from html.parser import HTMLParser
 from io import BytesIO
 from typing import Annotated
@@ -12,18 +13,19 @@ from xml.etree.ElementTree import Element, SubElement, tostring
 import aiohttp
 import magic
 from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import SecretStr
-from starlette.staticfiles import StaticFiles
+from starlette.staticfiles import NotModifiedResponse, StaticFiles
 
 import http_client
 from config import IMAGE_CONTENT_TYPES, IMAGE_REMOTE_MAX_FILE_SIZE
+from json_response import JSONResponseUTF8
 from middlewares.cache_control_middleware import cache_control
 from models.payload import ImageKey, Payload
 from openstreetmap import OpenStreetMap, osm_user_has_active_block
-from payload_response import payload_response
+from payload_response import is_not_modified, payload_response
 from services.aed_service import AEDService
-from services.byte_cache import byte_cache
+from services.byte_cache import image_cache
 from services.photo_report_service import PhotoReportService
 from services.photo_service import PhotoService
 from utils import get_wikimedia_commons_url, run_blocking
@@ -31,10 +33,16 @@ from utils import get_wikimedia_commons_url, run_blocking
 router = APIRouter(prefix='/photos')
 _files = StaticFiles()
 _IMAGE_TTL = timedelta(days=7).total_seconds()
+_RSS_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_NO_STORE = {'Cache-Control': 'no-store'}
 
 
 def _image_unavailable(status_code: int) -> HTTPException:
-    return HTTPException(status_code, 'Image unavailable', headers={'Cache-Control': 'no-store'})
+    return HTTPException(status_code, 'Image unavailable', headers=_NO_STORE)
+
+
+def _no_store_response(content: str, status_code: int) -> Response:
+    return Response(content, status_code=status_code, headers=_NO_STORE)
 
 
 @asynccontextmanager
@@ -80,14 +88,17 @@ async def _fetch_image(url: str) -> tuple[bytes, str]:
 
 
 @router.get('/view/{id}.webp')
-@cache_control(timedelta(days=365), stale=timedelta(days=365))
+@cache_control(timedelta(days=365), stale=None, stale_if_error=None, immutable=True)
 async def view(request: Request, id: str):
     photo = await PhotoService.get_by_id(id)
     if photo is None:
-        return Response(f'Photo {id!r} not found', 404)
+        return Response(f'Photo {id!r} not found', 404, headers={'Cache-Control': 'public, max-age=60'})
 
     stat = await run_blocking(photo.file_path.stat)
-    return _files.file_response(photo.file_path, stat, request.scope)
+    response = FileResponse(photo.file_path, stat_result=stat, headers={'ETag': f'"{photo.id}"'})
+    if _files.is_not_modified(response.headers, request.headers):
+        return NotModifiedResponse(response.headers)
+    return response
 
 
 @router.get('/proxy/direct/{url_encoded:path}')
@@ -100,7 +111,9 @@ async def proxy_direct(request: Request, url_encoded: str):
         url = unquote_plus(url)
 
     try:
-        payload = await byte_cache.get(ImageKey('direct', url), lambda: _image_payload(url), ttl=_IMAGE_TTL)
+        payload = await image_cache.get(
+            ImageKey('direct', url), lambda: _image_payload(url), ttl=_IMAGE_TTL, stale=_IMAGE_TTL
+        )
     except HTTPException as exc:
         return JSONResponse({'detail': exc.detail}, status_code=exc.status_code, headers=exc.headers)
     return payload_response(request, payload)
@@ -108,7 +121,7 @@ async def proxy_direct(request: Request, url_encoded: str):
 
 async def _image_payload(url: str) -> Payload:
     file, content_type = await _fetch_image(url)
-    return Payload.create(file, content_type)
+    return await Payload.create_async(file, content_type)
 
 
 @router.get('/proxy/wikimedia-commons/{path_encoded:path}')
@@ -116,8 +129,11 @@ async def _image_payload(url: str) -> Payload:
 async def proxy_wikimedia_commons(request: Request, path_encoded: str):
     meta_url = get_wikimedia_commons_url(unquote_plus(path_encoded))
     try:
-        payload = await byte_cache.get(
-            ImageKey('wikimedia', meta_url), lambda: _wikimedia_payload(meta_url), ttl=_IMAGE_TTL
+        payload = await image_cache.get(
+            ImageKey('wikimedia', meta_url),
+            lambda: _wikimedia_payload(meta_url),
+            ttl=_IMAGE_TTL,
+            stale=_IMAGE_TTL,
         )
     except HTTPException as exc:
         return JSONResponse({'detail': exc.detail}, status_code=exc.status_code, headers=exc.headers)
@@ -162,43 +178,43 @@ async def upload(
     accept_licenses = ('CC0',)
 
     if file_license not in accept_licenses:
-        return Response(f'Unsupported license {file_license!r}, must be one of {accept_licenses}', 400)
+        return _no_store_response(f'Unsupported license {file_license!r}, must be one of {accept_licenses}', 400)
     if file.size is None or file.size <= 0:
-        return Response('File must not be empty', 400)
+        return _no_store_response('File must not be empty', 400)
 
     content_type = magic.from_buffer(await file.read(2048), mime=True)
     await file.seek(0)
     if content_type not in IMAGE_CONTENT_TYPES:
-        return Response(f'Unsupported file type {content_type!r}, must be one of {IMAGE_CONTENT_TYPES}', 400)
+        return _no_store_response(f'Unsupported file type {content_type!r}, must be one of {IMAGE_CONTENT_TYPES}', 400)
 
     try:
         oauth2_credentials_dict: dict = json.loads(oauth2_credentials)
     except json.JSONDecodeError:
-        return Response('OAuth2 credentials must be a JSON object', 400)
+        return _no_store_response('OAuth2 credentials must be a JSON object', 400)
     if not isinstance(oauth2_credentials_dict, dict):
-        return Response('OAuth2 credentials must be a JSON object', 400)
+        return _no_store_response('OAuth2 credentials must be a JSON object', 400)
     if not isinstance(oauth2_credentials_dict.get('access_token'), str) or not oauth2_credentials_dict['access_token']:
-        return Response('OAuth2 credentials must contain an access_token field', 400)
+        return _no_store_response('OAuth2 credentials must contain an access_token field', 400)
     oauth2_token = SecretStr(oauth2_credentials_dict['access_token'])
     del oauth2_credentials_dict
 
     aed = await AEDService.get_by_id(node_id)
     if aed is None:
-        return Response(f'Node {node_id} not found, perhaps it is not an AED?', 404)
+        return _no_store_response(f'Node {node_id} not found, perhaps it is not an AED?', 404)
 
     osm = OpenStreetMap(oauth2_token)
     osm_user = await osm.get_authorized_user()
     if osm_user is None:
-        return Response('OAuth2 credentials are invalid', 401)
+        return _no_store_response('OAuth2 credentials are invalid', 401)
     if osm_user_has_active_block(osm_user):
-        return Response('User has an active block on OpenStreetMap', 403)
+        return _no_store_response('User has an active block on OpenStreetMap', 403)
 
     user_id = osm_user['id']
     photo = await PhotoService.upload(node_id, user_id, file)
     photo_url = f'{request.base_url}api/v1/photos/view/{photo.id}.webp'
     node_xml = await osm.get_node_xml(node_id)
     if node_xml is None:
-        return Response(f'Node {node_id} not found on remote', 404)
+        return _no_store_response(f'Node {node_id} not found on remote', 404)
 
     await osm.update_node_tags(
         node_xml,
@@ -208,26 +224,30 @@ async def upload(
         },
     )
 
-    return True
+    return JSONResponseUTF8(True, headers=_NO_STORE)
 
 
 @router.post('/report')
 async def report(id: Annotated[str, Form()]):
     await PhotoReportService.create(id)
-    return Response()
+    return Response(headers=_NO_STORE)
 
 
 @router.get('/report/rss.xml')
+@cache_control(timedelta(minutes=5), stale=timedelta(hours=1), stale_if_error=timedelta(days=1))
 async def report_rss(request: Request):
+    reports = await PhotoReportService.get_recent()
+    last_build = reports[0].created_at if reports else _RSS_EPOCH
+
     rss = Element('rss', version='2.0', attrib={'xmlns:atom': 'http://www.w3.org/2005/Atom'})
     channel = SubElement(rss, 'channel')
     SubElement(channel, 'title').text = 'AED Photo Reports'
     SubElement(channel, 'link').text = str(request.url)
     SubElement(channel, 'description').text = 'This feed contains a list of recent AED photo reports'
     SubElement(channel, 'atom:link', href=str(request.url), rel='self')
-    SubElement(channel, 'lastBuildDate').text = format_datetime(datetime.now(UTC))
+    SubElement(channel, 'lastBuildDate').text = format_datetime(last_build)
 
-    for report in await PhotoReportService.get_recent():
+    for report in reports:
         photo = report.photo
 
         item = SubElement(channel, 'item')
@@ -239,4 +259,9 @@ async def report_rss(request: Request):
         SubElement(item, 'guid', isPermaLink='false').text = report.id
         SubElement(item, 'pubDate').text = format_datetime(report.created_at)
 
-    return Response(content=tostring(rss, encoding='utf-8', xml_declaration=True), media_type='application/rss+xml')
+    content = tostring(rss, encoding='utf-8', xml_declaration=True)
+    etag = f'W/"rss-{blake2b(content, digest_size=16).hexdigest()}"'
+    headers = {'ETag': etag}
+    if is_not_modified(request, etag):
+        return Response(status_code=304, headers=headers)
+    return Response(content=content, media_type='application/rss+xml', headers=headers)

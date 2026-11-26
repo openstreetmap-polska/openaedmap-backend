@@ -2,6 +2,7 @@ import json
 import logging
 from asyncio import Event, sleep, to_thread
 from collections.abc import Iterable
+from datetime import timedelta
 from hashlib import blake2b
 from time import time
 from typing import NoReturn
@@ -13,13 +14,30 @@ from country_code_assigner import CountryCodeAssigner
 from db import connection, publication
 from models.country import CountrySummary
 from models.osm_country import OSMCountry
+from models.payload import CountryGeometriesKey, CountryNamesKey, Payload
 from osm_countries import get_osm_countries
+from services.byte_cache import byte_cache
 from services.state_service import StateService, set_state
 from services.tile_service import TileService
 from utils import retry_exponential
 
+# ~1.3 CSS pixels at max country zoom z=5 (11.25 deg / 512 px = 0.022 deg/px); keeps compressed GeoJSON ~180-190 KiB.
+_GEOMETRIES_SIMPLIFY_TOLERANCE = 0.03
+_NAMES_CACHE_TTL = timedelta(minutes=5).total_seconds()
+_NAMES_CACHE_STALE = timedelta(days=7).total_seconds()
+_GEOMETRIES_CACHE_TTL = timedelta(days=7).total_seconds()
+_GEOMETRIES_CACHE_STALE = timedelta(days=7).total_seconds()
+
+_known_languages: frozenset[str] | None = None
+
 
 class CountryService:
+    @staticmethod
+    def invalidate_cache() -> None:
+        global _known_languages
+        _known_languages = None
+        byte_cache.invalidate(lambda key: isinstance(key, (CountryGeometriesKey, CountryNamesKey)))
+
     @staticmethod
     async def update_db_task(started: Event) -> NoReturn:
         if await StateService.get('country') is not None:
@@ -32,7 +50,14 @@ class CountryService:
 
     @staticmethod
     @trace
+    async def exists(code: str) -> bool:
+        async with connection() as conn:
+            return bool(await conn.fetchval('SELECT EXISTS(SELECT 1 FROM country WHERE code = $1)', code))
+
+    @staticmethod
+    @trace
     async def get_names() -> list[CountrySummary]:
+        global _known_languages
         async with connection() as conn:
             rows = await conn.fetch("""
                 SELECT code, names::text, coalesce(feature_count, 0) AS feature_count, false AS world
@@ -41,7 +66,104 @@ class CountryService:
                 SELECT 'WORLD', '{"default":"World"}', feature_count, true FROM map_revision
                 ORDER BY world, code
             """)
-        return [CountrySummary(r['code'], json.loads(r['names']), r['feature_count']) for r in rows]
+        countries = [CountrySummary(r['code'], json.loads(r['names']), r['feature_count']) for r in rows]
+        languages: set[str] = set()
+        for country in countries:
+            languages.update(key for key in country.names if key != 'default')
+        _known_languages = frozenset(languages)
+        return countries
+
+    @staticmethod
+    @trace
+    async def get_names_payload(language: str | None) -> Payload:
+        prefetched: list[CountrySummary] | None = None
+        if language is None:
+            cache_key = CountryNamesKey(None)
+        else:
+            if _known_languages is None:
+                prefetched = await CountryService.get_names()
+            known = _known_languages or frozenset()
+            # Map unknown valid language codes to one shared default-only cache entry.
+            cache_key = CountryNamesKey(language if language in known else '')
+
+        async def build() -> Payload:
+            countries = prefetched if prefetched is not None else await CountryService.get_names()
+            return await to_thread(_build_names_payload, countries, cache_key.language)
+
+        return await byte_cache.get(cache_key, build, ttl=_NAMES_CACHE_TTL, stale=_NAMES_CACHE_STALE)
+
+    @staticmethod
+    @trace
+    async def get_geometries_payload() -> Payload:
+        async def build() -> Payload:
+            async with connection() as conn, conn.transaction(isolation='repeatable_read', readonly=True):
+                country_revision = await conn.fetchval('SELECT country_revision FROM map_revision')
+                fingerprint = await conn.fetchval("SELECT data->>'fingerprint' FROM state WHERE key = 'country'")
+                rows = await conn.fetch(
+                    """
+                    SELECT
+                        code,
+                        names->>'default' AS default_name,
+                        ST_AsGeoJSON(ST_SimplifyPreserveTopology(geometry, $1), 2) AS border_geojson,
+                        ST_AsGeoJSON(label_position, 4) AS label_geojson
+                    FROM country
+                    ORDER BY code
+                    """,
+                    _GEOMETRIES_SIMPLIFY_TOLERANCE,
+                )
+            raw_rows = [(r['code'], r['default_name'], r['border_geojson'], r['label_geojson']) for r in rows]
+            return await to_thread(_build_geometries_payload, raw_rows, country_revision, fingerprint)
+
+        return await byte_cache.get(
+            CountryGeometriesKey(), build, ttl=_GEOMETRIES_CACHE_TTL, stale=_GEOMETRIES_CACHE_STALE
+        )
+
+
+def _build_names_payload(countries: list[CountrySummary], language: str | None) -> Payload:
+    items = []
+    for country in countries:
+        if language is None:
+            country_names = country.names
+        elif language and language in country.names:
+            country_names = {language: country.names[language]}
+        elif 'default' in country.names:
+            country_names = {'default': country.names['default']}
+        else:
+            country_names = {}
+        items.append({
+            'country_code': country.code,
+            'country_names': country_names,
+            'feature_count': country.feature_count,
+            'data_path': f'/api/v1/countries/{country.code}.geojson',
+        })
+    content = json.dumps(items, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8')
+    return Payload.create(content, 'application/json; charset=utf-8')
+
+
+def _build_geometries_payload(
+    rows: list[tuple[str, str | None, str, str]],
+    country_revision: int,
+    fingerprint: str | None,
+) -> Payload:
+    features: list[str] = []
+    for code, default_name, border_geojson, label_geojson in rows:
+        code_json = json.dumps(code, ensure_ascii=False)
+        name_json = json.dumps(default_name, ensure_ascii=False)
+        features.append(
+            f'{{"type":"Feature","geometry":{border_geojson},'
+            f'"properties":{{"kind":"border","country_code":{code_json}}}}}'
+        )
+        features.append(
+            f'{{"type":"Feature","geometry":{label_geojson},'
+            f'"properties":{{"kind":"label","country_code":{code_json},"default_name":{name_json}}}}}'
+        )
+    content = ('{"type":"FeatureCollection","features":[' + ','.join(features) + ']}').encode('utf-8')
+    tag_id = fingerprint[:16] if fingerprint else blake2b(content, digest_size=8).hexdigest()
+    return Payload.create(
+        content,
+        'application/geo+json; charset=utf-8',
+        etag_base=f'countries-geo-r{country_revision}-{tag_id}',
+    )
 
 
 @retry_exponential(None, start=4)
@@ -61,7 +183,13 @@ async def _update_db() -> None:
         'fingerprint': fingerprint,
     }
     replacing = False
-    async with publication(lambda: TileService.invalidate_all() if replacing else None) as conn:
+
+    def invalidate() -> None:
+        if replacing:
+            TileService.invalidate_all()
+            CountryService.invalidate_cache()
+
+    async with publication(invalidate) as conn:
         current = await conn.fetchval("SELECT data::text FROM state WHERE key = 'country'")
         if (json.loads(current) if current else None) != state:
             return

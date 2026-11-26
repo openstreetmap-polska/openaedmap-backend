@@ -3,11 +3,12 @@ from datetime import datetime, timedelta
 from urllib.parse import quote_plus
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Response
+from fastapi import APIRouter, Request, Response
 from tzfpy import get_tz
 
 from json_response import JSONResponseUTF8
 from middlewares.cache_control_middleware import cache_control
+from payload_response import is_not_modified
 from services.aed_service import AEDService
 from services.photo_service import PhotoService
 from utils import get_wikimedia_commons_url
@@ -85,10 +86,14 @@ async def _get_image_data(tags: dict[str, str]) -> dict:
 
 @router.get('/node/{node_id}')
 @cache_control(timedelta(minutes=1), stale=timedelta(minutes=5))
-async def get_node(node_id: int):
+async def get_node(request: Request, node_id: int):
     aed = await AEDService.get_by_id(node_id)
     if aed is None:
-        return Response(f'Node {node_id} not found', 404)
+        return Response(f'Node {node_id} not found', 404, headers={'Cache-Control': 'public, max-age=30'})
+
+    etag = f'W/"node-{node_id}-v{aed.version}"'
+    if is_not_modified(request, etag):
+        return Response(status_code=304, headers={'ETag': etag, 'Vary': 'Accept-Encoding'})
 
     photo_dict = await _get_image_data(aed.tags)
 
@@ -99,21 +104,24 @@ async def get_node(node_id: int):
         '@timezone_offset': timezone_offset,
     }
 
-    return JSONResponseUTF8({
-        'version': 0.6,
-        'copyright': 'OpenStreetMap and contributors',
-        'attribution': 'https://www.openstreetmap.org/copyright',
-        'license': 'https://opendatacommons.org/licenses/odbl/1-0/',
-        'elements': [
-            {
-                **photo_dict,
-                **timezone_dict,
-                'type': 'node',
-                'id': node_id,
-                'lat': y,
-                'lon': x,
-                'tags': aed.tags,
-                'version': aed.version,
-            }
-        ],
-    })
+    return JSONResponseUTF8(
+        {
+            'version': 0.6,
+            'copyright': 'OpenStreetMap and contributors',
+            'attribution': 'https://www.openstreetmap.org/copyright',
+            'license': 'https://opendatacommons.org/licenses/odbl/1-0/',
+            'elements': [
+                {
+                    **photo_dict,
+                    **timezone_dict,
+                    'type': 'node',
+                    'id': node_id,
+                    'lat': y,
+                    'lon': x,
+                    'tags': aed.tags,
+                    'version': aed.version,
+                }
+            ],
+        },
+        headers={'ETag': etag},
+    )
