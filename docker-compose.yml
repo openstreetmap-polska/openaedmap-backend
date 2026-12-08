@@ -11,14 +11,17 @@ services:
         "--timeout-keep-alive",
         "300",
         "--proxy-headers",
-        "--forwarded-allow-ips",
+        "--trusted-peers",
         "*",
       ]
+    # h2corn drains requests (5 s), cancels the rest, then runs lifespan shutdown (up to 30 s).
+    stop_grace_period: 50s
 
     shm_size: '2gb'
 
     ports:
-      - ${LISTEN:-80}:8000
+      # Trusting every peer's forwarding headers is safe only on a loopback publication.
+      - ${LISTEN:?set LISTEN to a loopback address in envs/compose/$TAG.env}:8000
 
     volumes:
       - ./data/postgres18:/app/data/postgres

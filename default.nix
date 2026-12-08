@@ -63,7 +63,8 @@ let
     set -o allexport
     ${pkgs.lib.optionalString (envTag != "") ''source "envs/app/${envTag}.env" set''}
     set +o allexport
-    exec h2corn main:app "$@"
+    # Startup waits for the first AED baseline, which takes minutes on an empty database.
+    exec h2corn main:app --timeout-lifespan-startup none "$@"
   '';
 in
 with pkgs;
