@@ -25,10 +25,15 @@ from db import connection
 from payload_response import is_not_modified, negotiate_encoding
 from utils import run_blocking
 
-_QUERY = (Path(__file__).parent.parent / 'sql/export.sql').read_text()
-_FORMAT = blake2b(_QUERY.encode(), digest_size=8).hexdigest()
-_WORLD_QUERY = raw_sql(_QUERY.replace('/* COUNTRY_FILTER */', ''))
-_COUNTRY_QUERY = raw_sql(_QUERY.replace('/* COUNTRY_FILTER */', 'AND country_codes @> ARRAY[$2]::varchar(8)[]'))
+_SQL = Path(__file__).parent.parent / 'sql'
+_FEATURE = (_SQL / 'export_feature.sql').read_text().strip()
+_WORLD_QUERY = raw_sql(
+    (_SQL / 'export.sql').read_text().replace('/* FEATURE */', _FEATURE).replace('/* COUNTRY_FILTER */', '')
+)
+_COUNTRY_QUERY = raw_sql((_SQL / 'export_country.sql').read_text().replace('/* FEATURE */', _FEATURE))
+# Preserve the existing validator across byte-identical changes to query plans.
+# Change it when feature serialization or compressor feed boundaries change.
+_FORMAT = '70c84d24f2730d9e'
 _ENCODINGS = ('zstd', 'br', 'gzip')
 _ZSTD_OPTIONS: dict[int, int] = {
     int(zstd.CompressionParameter.compression_level): 4,
@@ -333,21 +338,29 @@ class ExportService:
         async with self.slot:
             writer = await run_blocking(_ExportWriter)
             date = datetime.now(UTC)
-            query = _WORLD_QUERY if country == 'WORLD' else _COUNTRY_QUERY
-            arguments = () if country == 'WORLD' else (country,)
             try:
                 await run_blocking(writer.write, b'{"type":"FeatureCollection","features":[')
                 async with connection() as conn, conn.transaction(isolation='repeatable_read', read_only=True):
                     revision = await conn.fetch_one('SELECT revision FROM map_revision', row=scalar(int))
-                    last_id = 0
-                    first = True
-                    while True:
-                        batch = await conn.fetch_one(query, (last_id, *arguments), row=_ExportBatch)
-                        if (page := batch.page()) is None:
-                            break
-                        last_id, content = page
-                        await run_blocking(writer.write, content if first else b',' + content)
-                        first = False
+                    if country == 'WORLD':
+                        last_id = 0
+                        first = True
+                        while True:
+                            batch = await conn.fetch_one(_WORLD_QUERY, (last_id,), row=_ExportBatch)
+                            if (page := batch.page()) is None:
+                                break
+                            last_id, content = page
+                            await run_blocking(writer.write, content if first else b',' + content)
+                            first = False
+                    else:
+                        # The country predicate is evaluated once per snapshot rather
+                        # than once per keyset page. Fetch one compressor-input page
+                        # at a time; the portal closes before sending the artifact.
+                        async with conn.stream(_COUNTRY_QUERY, (country,), row=scalar(bytes), fetch_size=1) as pages:
+                            first = True
+                            async for content in pages:
+                                await run_blocking(writer.write, content if first else b',' + content)
+                                first = False
                 await run_blocking(writer.write, b']}')
                 encoded_files = await run_blocking(writer.finish)
             except BaseException:

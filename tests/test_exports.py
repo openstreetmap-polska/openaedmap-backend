@@ -27,6 +27,27 @@ async def test_country_export_preserves_filter_and_cursor_across_pages(database)
 
 
 @pytest.mark.asyncio
+async def test_country_portal_preserves_paged_export_wire_bytes(database):
+    from services.export_service import ExportService
+
+    # The country and world paths have the same rows here. Force a second
+    # compressor feed, including JSON escaping, non-ASCII and raw tag precedence.
+    await seed_aeds([
+        (id, 1, {'name': f'AED {id} é "quoted"\n', '@osm_type': 'raw'}, 12.3456789012345, -2.0, ['AA'])
+        for id in range(1, 1002)
+    ])
+    service = ExportService()
+    try:
+        async with service.open('WORLD') as world, service.open('AA') as country:
+            for encoding in (None, 'zstd', 'br', 'gzip'):
+                world_file, world_size, _ = world.variant(encoding)
+                country_file, country_size, _ = country.variant(encoding)
+                assert os.pread(country_file.fileno(), country_size, 0) == os.pread(world_file.fileno(), world_size, 0)
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
 async def test_export_readers_share_and_retain_artifact_until_revision_advances(database):
     from db import connection
     from services.export_service import ExportService
@@ -116,7 +137,8 @@ async def test_slow_reader_does_not_block_preparing_another_country(database):
 
 
 @pytest.mark.asyncio
-async def test_cancelling_last_export_reader_stops_database_work_and_releases_slot(database):
+@pytest.mark.parametrize('country', ['WORLD', 'AA'])
+async def test_cancelling_last_export_reader_stops_database_work_and_releases_slot(database, country):
     from db import connection
     from services.export_service import ExportService
 
@@ -126,7 +148,7 @@ async def test_cancelling_last_export_reader_stops_database_work_and_releases_sl
             await locker.execute('LOCK TABLE aed IN ACCESS EXCLUSIVE MODE')
 
             async def read():
-                async with service.open('WORLD'):
+                async with service.open(country):
                     pytest.fail('Export must wait for the table lock')
 
             pending = asyncio.create_task(read())
@@ -145,7 +167,7 @@ async def test_cancelling_last_export_reader_stops_database_work_and_releases_sl
                 if not pending.done():
                     pending.cancel()
                     await asyncio.gather(pending, return_exceptions=True)
-        async with asyncio.timeout(5), service.open('WORLD') as prepared:
+        async with asyncio.timeout(5), service.open(country) as prepared:
             assert json.loads(os.pread(prepared.file.fileno(), 65536, 0))['features'] == []
     finally:
         await service.close()
