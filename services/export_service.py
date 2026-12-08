@@ -16,6 +16,7 @@ from typing import BinaryIO
 
 import brotli
 from fastapi import HTTPException
+from gres import raw_sql, scalar
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.types import Receive, Scope, Send
@@ -26,8 +27,8 @@ from utils import run_blocking
 
 _QUERY = (Path(__file__).parent.parent / 'sql/export.sql').read_text()
 _FORMAT = blake2b(_QUERY.encode(), digest_size=8).hexdigest()
-_WORLD_QUERY = _QUERY.replace('/* COUNTRY_FILTER */', '')
-_COUNTRY_QUERY = _QUERY.replace('/* COUNTRY_FILTER */', 'AND country_codes @> ARRAY[$2]::varchar(8)[]')
+_WORLD_QUERY = raw_sql(_QUERY.replace('/* COUNTRY_FILTER */', ''))
+_COUNTRY_QUERY = raw_sql(_QUERY.replace('/* COUNTRY_FILTER */', 'AND country_codes @> ARRAY[$2]::varchar(8)[]'))
 _ENCODINGS = ('zstd', 'br', 'gzip')
 _ZSTD_OPTIONS: dict[int, int] = {
     int(zstd.CompressionParameter.compression_level): 4,
@@ -35,6 +36,20 @@ _ZSTD_OPTIONS: dict[int, int] = {
 }
 _MAX_CACHED_ENTRIES = 16
 _MAX_CACHED_BYTES = 256 * 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class _ExportBatch:
+    next_id: int | None
+    count: int
+    content: bytes | None
+
+    def page(self) -> tuple[int, bytes] | None:
+        if self.count == 0:
+            return None
+        if self.next_id is None or self.content is None:
+            raise RuntimeError('Nonempty export batch is missing its cursor or content')
+        return self.next_id, self.content
 
 
 def _etag_base(country: str, revision: int) -> str:
@@ -49,7 +64,7 @@ def _etag(country: str, revision: int, encoding: str | None = None) -> str:
 
 async def _revision() -> int:
     async with connection() as conn:
-        return await conn.fetchval('SELECT revision FROM map_revision')
+        return await conn.fetch_one('SELECT revision FROM map_revision', row=scalar(int))
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,18 +337,17 @@ class ExportService:
             arguments = () if country == 'WORLD' else (country,)
             try:
                 await run_blocking(writer.write, b'{"type":"FeatureCollection","features":[')
-                async with connection() as conn, conn.transaction(isolation='repeatable_read', readonly=True):
-                    revision = await conn.fetchval('SELECT revision FROM map_revision')
+                async with connection() as conn, conn.transaction(isolation='repeatable_read', read_only=True):
+                    revision = await conn.fetch_one('SELECT revision FROM map_revision', row=scalar(int))
                     last_id = 0
                     first = True
                     while True:
-                        row = await conn.fetchrow(query, last_id, *arguments)
-                        if row['count'] == 0:
+                        batch = await conn.fetch_one(query, (last_id, *arguments), row=_ExportBatch)
+                        if (page := batch.page()) is None:
                             break
-                        content = row['content'] if first else b',' + row['content']
-                        await run_blocking(writer.write, content)
+                        last_id, content = page
+                        await run_blocking(writer.write, content if first else b',' + content)
                         first = False
-                        last_id = row['next_id']
                 await run_blocking(writer.write, b']}')
                 encoded_files = await run_blocking(writer.finish)
             except BaseException:

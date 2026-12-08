@@ -1,15 +1,16 @@
 [project]
 dependencies = [
   "aiohttp",
-  "asyncpg",
   "fastapi",
+  "gres",
   "h2corn",
   "numpy",
+  "opentelemetry-api",
   "pillow",
   "python-magic",
   "python-multipart",
   "scikit-learn",
-  "sentry-sdk[aiohttp,asyncpg,fastapi]<3",
+  "sentry-sdk[aiohttp,fastapi]<3",
   "starlette-compress",
   "supervisor",
   "tzfpy",

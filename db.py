@@ -2,28 +2,33 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-import asyncpg
+from gres import Connection, Pool, raw_sql
+from sentry_sdk import get_client
 
 from config import POSTGRES_URL
+from sentry_gres import SentryGresProvider
 
-_pool: asyncpg.Pool | None = None
+_pool: Pool | None = None
 
 
 async def open_database() -> None:
     global _pool
-    pool = await asyncpg.create_pool(
+    pool = Pool(
         POSTGRES_URL,
         min_size=1,
         max_size=6,
-        command_timeout=120,
-        server_settings={'application_name': 'openaedmap', 'jit': 'off'},
+        operation_timeout=120,
+        application_name='openaedmap',
+        tracer_provider=SentryGresProvider() if get_client().is_active() else None,
+        server_settings={'jit': 'off'},
     )
+    await pool.open()
     try:
-        schema = Path(__file__).with_name('schema.sql').read_text()
-        async with pool.acquire() as conn, conn.transaction():
+        schema = raw_sql(Path(__file__).with_name('schema.sql').read_text())
+        async with pool.connection() as conn, conn.transaction():
             await conn.execute(schema)
     except BaseException:
-        await pool.close()
+        await pool.aclose()
         raise
     _pool = pool
 
@@ -31,20 +36,20 @@ async def open_database() -> None:
 async def close_database() -> None:
     global _pool
     if _pool is not None:
-        await _pool.close()
+        await _pool.aclose()
         _pool = None
 
 
 @asynccontextmanager
-async def connection() -> AsyncGenerator[asyncpg.Connection]:
+async def connection() -> AsyncGenerator[Connection]:
     if _pool is None:
         raise RuntimeError('Database has not been opened')
-    async with _pool.acquire() as conn:
+    async with _pool.connection() as conn:
         yield conn
 
 
 @asynccontextmanager
-async def publication(invalidate: Callable[[], None]) -> AsyncGenerator[asyncpg.Connection]:
+async def publication(invalidate: Callable[[], None]) -> AsyncGenerator[Connection]:
     async with connection() as conn:
         try:
             async with conn.transaction():

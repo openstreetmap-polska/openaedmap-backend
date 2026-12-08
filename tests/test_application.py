@@ -146,3 +146,24 @@ async def test_tile_zoom_tier_cache_control_and_empty_tile_payload_reuse(databas
     assert byte_cache.entries[TileKey(8, 0, 0)].payload is EMPTY_AEDS_PAYLOAD
     assert byte_cache.entries[TileKey(12, 0, 0)].payload is EMPTY_AEDS_PAYLOAD
     assert byte_cache.entries[TileKey(15, 0, 0)].payload is EMPTY_AEDS_PAYLOAD
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', ['PoolBusyError', 'ConnectionError'])
+async def test_temporary_database_failure_returns_retryable_503(monkeypatch, failure):
+    from gres import errors
+
+    from main import app
+    from services.aed_service import AEDService
+
+    async def unavailable(_):
+        raise getattr(errors, failure)('temporary database failure')
+
+    monkeypatch.setattr(AEDService, 'get_by_id', staticmethod(unavailable))
+    transport = httpx.ASGITransport(app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+        response = await client.get('/api/v1/node/5501')
+
+    assert response.status_code == 503
+    assert response.headers['retry-after'] == '1'
+    assert 'cache-control' not in response.headers

@@ -7,6 +7,7 @@ from hashlib import blake2b
 from time import time
 from typing import NoReturn
 
+from gres import scalar
 from sentry_sdk import start_transaction, trace
 
 from config import COUNTRY_UPDATE_DELAY
@@ -52,21 +53,27 @@ class CountryService:
     @trace
     async def exists(code: str) -> bool:
         async with connection() as conn:
-            return bool(await conn.fetchval('SELECT EXISTS(SELECT 1 FROM country WHERE code = $1)', code))
+            return await conn.fetch_one(
+                'SELECT EXISTS(SELECT 1 FROM country WHERE code = $1)', (code,), row=scalar(bool)
+            )
 
     @staticmethod
     @trace
     async def get_names() -> list[CountrySummary]:
         global _known_languages
         async with connection() as conn:
-            rows = await conn.fetch("""
-                SELECT code, names::text, coalesce(feature_count, 0) AS feature_count, false AS world
-                FROM country LEFT JOIN country_count USING (code)
-                UNION ALL
-                SELECT 'WORLD', '{"default":"World"}', feature_count, true FROM map_revision
+            countries = await conn.fetch_all(
+                """
+                SELECT code, names, feature_count FROM (
+                    SELECT code, names, coalesce(feature_count, 0) AS feature_count, false AS world
+                    FROM country LEFT JOIN country_count USING (code)
+                    UNION ALL
+                    SELECT 'WORLD', '{"default":"World"}', feature_count, true FROM map_revision
+                ) summaries
                 ORDER BY world, code
-            """)
-        countries = [CountrySummary(r['code'], json.loads(r['names']), r['feature_count']) for r in rows]
+                """,
+                row=CountrySummary,
+            )
         languages: set[str] = set()
         for country in countries:
             languages.update(key for key in country.names if key != 'default')
@@ -96,10 +103,12 @@ class CountryService:
     @trace
     async def get_geometries_payload() -> Payload:
         async def build() -> Payload:
-            async with connection() as conn, conn.transaction(isolation='repeatable_read', readonly=True):
-                country_revision = await conn.fetchval('SELECT country_revision FROM map_revision')
-                fingerprint = await conn.fetchval("SELECT data->>'fingerprint' FROM state WHERE key = 'country'")
-                rows = await conn.fetch(
+            async with connection() as conn, conn.transaction(isolation='repeatable_read', read_only=True):
+                country_revision = await conn.fetch_one('SELECT country_revision FROM map_revision', row=scalar(int))
+                fingerprint = await conn.fetch_optional(
+                    "SELECT data->>'fingerprint' FROM state WHERE key = 'country'", row=scalar(str | None)
+                )
+                rows = await conn.fetch_all(
                     """
                     SELECT
                         code,
@@ -109,10 +118,10 @@ class CountryService:
                     FROM country
                     ORDER BY code
                     """,
-                    _GEOMETRIES_SIMPLIFY_TOLERANCE,
+                    (_GEOMETRIES_SIMPLIFY_TOLERANCE,),
+                    row=tuple,
                 )
-            raw_rows = [(r['code'], r['default_name'], r['border_geojson'], r['label_geojson']) for r in rows]
-            return await to_thread(_build_geometries_payload, raw_rows, country_revision, fingerprint)
+            return await to_thread(_build_geometries_payload, rows, country_revision, fingerprint)
 
         return await byte_cache.get(
             CountryGeometriesKey(), build, ttl=_GEOMETRIES_CACHE_TTL, stale=_GEOMETRIES_CACHE_STALE
@@ -190,8 +199,8 @@ async def _update_db() -> None:
             CountryService.invalidate_cache()
 
     async with publication(invalidate) as conn:
-        current = await conn.fetchval("SELECT data::text FROM state WHERE key = 'country'")
-        if (json.loads(current) if current else None) != state:
+        current = await conn.fetch_optional("SELECT data FROM state WHERE key = 'country'", row=scalar(dict))
+        if current != state:
             return
         if state is not None and state.get('fingerprint') == fingerprint:
             await set_state(conn, 'country', new_state)
@@ -200,14 +209,17 @@ async def _update_db() -> None:
             'CREATE TEMP TABLE incoming_country (code varchar(8) PRIMARY KEY, names jsonb, geometry jsonb, label jsonb) '
             'ON COMMIT DROP'
         )
-        await conn.copy_records_to_table('incoming_country', records=records)
-        invalid = await conn.fetchval("""
+        await conn.copy_from_rows('incoming_country', records, columns=('code', 'names', 'geometry', 'label'))
+        invalid = await conn.fetch_optional(
+            """
             SELECT code FROM incoming_country
             WHERE NOT ST_IsValid(ST_GeomFromGeoJSON(geometry)) OR ST_IsEmpty(ST_GeomFromGeoJSON(geometry))
               OR GeometryType(ST_GeomFromGeoJSON(geometry)) NOT IN ('POLYGON', 'MULTIPOLYGON')
               OR GeometryType(ST_GeomFromGeoJSON(label)) <> 'POINT'
             LIMIT 1
-        """)
+            """,
+            row=scalar(str),
+        )
         if invalid is not None:
             raise ValueError(f'Invalid country geometry: {invalid}')
         replacing = True

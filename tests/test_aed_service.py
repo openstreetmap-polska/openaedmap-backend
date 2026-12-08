@@ -2,6 +2,7 @@ import gzip
 from asyncio import timeout
 
 import pytest
+from gres import scalar
 
 from tests.data import seed_aeds, seed_countries
 from tests.http import mock_http
@@ -30,9 +31,9 @@ async def test_replication_uses_latest_terminal_state_and_atomic_memberships(dat
     assert aed.version == 2
     assert aed.tags['name'] == 'New AED'
     async with connection() as conn:
-        assert await conn.fetchval('SELECT country_codes FROM aed WHERE id=42') == ['AA']
-        assert await conn.fetchval("SELECT feature_count FROM country_count WHERE code='AA'") == 1
-        assert await conn.fetchval('SELECT feature_count FROM map_revision') == 1
+        assert await conn.fetch_one('SELECT country_codes FROM aed WHERE id=42', row=scalar()) == ['AA']
+        assert await conn.fetch_one("SELECT feature_count FROM country_count WHERE code='AA'", row=scalar()) == 1
+        assert await conn.fetch_one('SELECT feature_count FROM map_revision', row=scalar()) == 1
     state = await StateService.get('aed')
     assert state is not None
     assert state['sequence'] == 11
@@ -56,8 +57,8 @@ async def test_replication_deletion_retains_version_and_replay_is_idempotent(dat
     await AEDService.publish(ReplicationBatch(22, 22, 3, (AED(81, 5, {'emergency': 'defibrillator'}, 2, 3),)), 21)
     assert await AEDService.get_by_id(81) is None
     async with connection() as conn:
-        assert await conn.fetchval('SELECT version FROM aed WHERE id=81') == 6
-        assert await conn.fetchval('SELECT feature_count FROM map_revision') == 0
+        assert await conn.fetch_one('SELECT version FROM aed WHERE id=81', row=scalar()) == 6
+        assert await conn.fetch_one('SELECT feature_count FROM map_revision', row=scalar()) == 0
 
 
 @pytest.mark.asyncio
@@ -79,7 +80,7 @@ async def test_conflicting_version_rolls_back_cursor_payload_and_counts(database
     assert aed.tags == {'name': 'Original'}
     assert await StateService.get('aed') == state
     async with connection() as conn:
-        assert await conn.fetchval('SELECT feature_count FROM map_revision') == 1
+        assert await conn.fetch_one('SELECT feature_count FROM map_revision', row=scalar()) == 1
 
 
 @pytest.mark.parametrize(
@@ -114,7 +115,7 @@ async def test_irrelevant_replication_advances_cursor_without_changing_content_r
     assert state is not None
     assert state['sequence'] == 41
     async with connection() as conn:
-        assert await conn.fetchval('SELECT revision FROM map_revision') == 0
+        assert await conn.fetch_one('SELECT revision FROM map_revision', row=scalar()) == 0
 
 
 @pytest.mark.asyncio

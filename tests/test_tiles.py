@@ -1,5 +1,6 @@
 import mapbox_vector_tile as mvt
 import pytest
+from gres import scalar
 
 from tests.data import seed_aeds, seed_countries
 
@@ -59,16 +60,19 @@ async def test_native_encoding_preserves_natural_feature_draw_order(database):
     from services.tile_service import _AEDS
 
     async with connection() as conn:
-        content = await conn.fetchval(
+        content = await conn.fetch_one(
             _AEDS,
-            6,
-            32,
-            32,
-            (None, 31, 11),
-            (2, None, None),
-            ('yes', '', 'yes'),
-            (0.02, 1.0, 2.0),
-            (-0.01, -1.0, -2.0),
+            (
+                6,
+                32,
+                32,
+                [None, 31, 11],
+                [2, None, None],
+                ['yes', '', 'yes'],
+                [0.02, 1.0, 2.0],
+                [-0.01, -1.0, -2.0],
+            ),
+            row=scalar(bytes),
         )
     features = mvt.decode(content)['defibrillators']['features']
     assert [feature['properties'].get('node_id') for feature in features] == [None, 31, 11]
@@ -130,4 +134,4 @@ async def test_native_count_labels_preserve_binary_float_rounding(database, n, e
     from db import connection
 
     async with connection() as conn:
-        assert await conn.fetchval('SELECT abbreviate_count($1)', n) == expected
+        assert await conn.fetch_one('SELECT abbreviate_count($1)', (n,), row=scalar()) == expected

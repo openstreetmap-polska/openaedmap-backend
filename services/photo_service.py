@@ -23,8 +23,9 @@ class PhotoService:
     @trace
     async def get_by_id(id: str, *, check_file: bool = True) -> Photo | None:
         async with connection() as conn:
-            row = await conn.fetchrow('SELECT id, node_id, user_id, created_at FROM photo WHERE id = $1', id)
-        photo = Photo(**row) if row else None
+            photo = await conn.fetch_optional(
+                'SELECT id, node_id, user_id, created_at FROM photo WHERE id = $1', (id,), row=Photo
+            )
 
         if photo is None:
             return None
@@ -42,13 +43,11 @@ class PhotoService:
             # The durable file precedes its row. An uncertain DB commit may leave
             # a recoverable file, but must never leave a row pointing to lost bytes.
             async with connection() as conn:
-                row = await conn.fetchrow(
+                return await conn.fetch_one(
                     'INSERT INTO photo (id, node_id, user_id) VALUES ($1, $2, $3) RETURNING *',
-                    id,
-                    node_id,
-                    user_id,
+                    (id, node_id, user_id),
+                    row=Photo,
                 )
-        return Photo(**row)
 
 
 def _publish_file(node_id: int, user_id: int, id: str, file: UploadFile) -> None:

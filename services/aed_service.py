@@ -1,4 +1,3 @@
-import json
 import logging
 from asyncio import Event, sleep, to_thread
 from collections.abc import Iterable
@@ -6,7 +5,7 @@ from pathlib import Path
 from time import time
 from typing import NoReturn
 
-from asyncpg import Connection
+from gres import Connection, PgPoint, raw_sql, scalar
 from sentry_sdk import start_transaction, trace
 
 from config import AED_UPDATE_DELAY, PLANET_REPLICA_URL
@@ -20,7 +19,7 @@ from services.tile_service import TileService
 from utils import retry_exponential
 
 _OVERPASS_QUERY = 'node[emergency=defibrillator];out meta qt;'
-_APPLY = (Path(__file__).parent.parent / 'sql/apply_aeds.sql').read_text()
+_APPLY = raw_sql((Path(__file__).parent.parent / 'sql/apply_aeds.sql').read_text())
 
 
 class AEDService:
@@ -38,19 +37,18 @@ class AEDService:
     @trace
     async def get_by_id(id: int) -> AED | None:
         async with connection() as conn:
-            row = await conn.fetchrow(
-                'SELECT id, version, tags::text, ST_X(position) AS lon, ST_Y(position) AS lat '
+            return await conn.fetch_optional(
+                'SELECT id, version, tags, ST_X(position) AS lon, ST_Y(position) AS lat '
                 'FROM aed WHERE id = $1 AND tags IS NOT NULL',
-                id,
+                (id,),
+                row=AED,
             )
-        return AED(row['id'], row['version'], json.loads(row['tags']), row['lon'], row['lat']) if row else None
 
     @staticmethod
     async def publish(batch: ReplicationBatch, expected_sequence: int) -> bool:
         changes: list[MapChange] = []
         async with publication(lambda: TileService.invalidate(changes)) as conn:
-            data = await conn.fetchval("SELECT data::text FROM state WHERE key = 'aed'")
-            state = json.loads(data) if data else {}
+            state = await conn.fetch_optional("SELECT data FROM state WHERE key = 'aed'", row=scalar(dict)) or {}
             current = state.get('sequence')
             if state.get('feed') != PLANET_REPLICA_URL:
                 raise ValueError('Replication feed identity changed; a new baseline is required')
@@ -78,11 +76,7 @@ class AEDService:
 async def _apply_changes(conn: Connection, changes: Iterable[NodeChange], *, details: bool = True) -> list[MapChange]:
     records = await to_thread(
         lambda: [
-            (
-                (c.id, c.version, json.dumps(c.tags, ensure_ascii=False), c.lon, c.lat)
-                if isinstance(c, AED)
-                else (c.id, c.version, None, None, None)
-            )
+            (c.id, c.version, c.tags, c.lon, c.lat) if isinstance(c, AED) else (c.id, c.version, None, None, None)
             for c in changes
         ]
     )
@@ -92,9 +86,10 @@ async def _apply_changes(conn: Connection, changes: Iterable[NodeChange], *, det
         'CREATE TEMP TABLE incoming (id bigint PRIMARY KEY, version bigint, tags jsonb, lon float8, lat float8) '
         'ON COMMIT DROP'
     )
-    await conn.copy_records_to_table('incoming', records=records)
+    await conn.copy_from_rows('incoming', records, columns=('id', 'version', 'tags', 'lon', 'lat'))
     await conn.execute('ANALYZE incoming')
-    conflict = await conn.fetchval("""
+    conflict = await conn.fetch_optional(
+        """
         SELECT incoming.id FROM incoming JOIN aed USING (id)
         WHERE incoming.version = aed.version AND (
             incoming.tags IS DISTINCT FROM aed.tags OR
@@ -103,19 +98,20 @@ async def _apply_changes(conn: Connection, changes: Iterable[NodeChange], *, det
                 incoming.lat IS DISTINCT FROM ST_Y(aed.position)
             ))
         ) LIMIT 1
-    """)
+        """,
+        row=scalar(int),
+    )
     if conflict is not None:
         raise ConflictingNodeVersionError(f'Conflicting committed node version: {conflict}')
-    rows = await conn.fetch(_APPLY, details)
+    rows = await conn.fetch_all(_APPLY, (details,), row=tuple)
     return [
-        MapChange(
-            tuple(row['before']) if row['before'] is not None else None,
-            tuple(row['after']) if row['after'] is not None else None,
-            row['render_changed'],
-            row['counts_changed'],
-        )
-        for row in rows
+        MapChange(_lon_lat(before), _lon_lat(after), render_changed, counts_changed)
+        for before, after, render_changed, counts_changed in rows
     ]
+
+
+def _lon_lat(point: PgPoint | None) -> tuple[float, float] | None:
+    return None if point is None else (point.x, point.y)
 
 
 @retry_exponential(None, start=4)
@@ -153,8 +149,8 @@ async def _update_db_snapshot() -> None:
     changes = await to_thread(reduce_changes, (*snapshot, *overlap))
     replacing = False
     async with publication(lambda: TileService.invalidate_all() if replacing else None) as conn:
-        current = await conn.fetchval("SELECT data::text FROM state WHERE key = 'aed'")
-        if (json.loads(current) if current else None) != expected_state:
+        current = await conn.fetch_optional("SELECT data FROM state WHERE key = 'aed'", row=scalar(dict))
+        if current != expected_state:
             logging.info('Discarded AED baseline superseded by committed replication')
             return
         replacing = True

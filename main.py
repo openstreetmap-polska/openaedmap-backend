@@ -1,8 +1,11 @@
+import logging
 from asyncio import Event, TaskGroup
 from contextlib import asynccontextmanager
 from datetime import timedelta
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from gres.errors import ConnectionError as DatabaseConnectionError
+from gres.errors import PoolBusyError
 
 import http_client
 from api.v1 import countries, node, photos, tile
@@ -41,7 +44,14 @@ async def lifespan(_):
             await close_database()
 
 
+async def database_unavailable(request: Request, error: Exception) -> JSONResponseUTF8:
+    logging.warning('Database unavailable: %s', error)
+    return JSONResponseUTF8({'detail': 'Database temporarily unavailable'}, 503, headers={'Retry-After': '1'})
+
+
 app = FastAPI(lifespan=lifespan, default_response_class=JSONResponseUTF8)
+app.add_exception_handler(DatabaseConnectionError, database_unavailable)
+app.add_exception_handler(PoolBusyError, database_unavailable)
 app.add_middleware(CacheControlMiddleware)
 app.add_middleware(CompressMiddleware)
 app.add_middleware(

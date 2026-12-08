@@ -5,8 +5,25 @@ from compression import zstd
 
 import httpx
 import pytest
+from gres import scalar
 
 from tests.data import seed_aeds
+
+
+@pytest.mark.asyncio
+async def test_country_export_preserves_filter_and_cursor_across_pages(database):
+    from services.export_service import ExportService
+
+    # 1,001 matching AEDs cross the 1,000-row page boundary. An intervening
+    # foreign AED must not affect the cursor or slip into the next page.
+    await seed_aeds([(id, 1, {}, 2.5, -1.25, ['BB' if id == 1001 else 'AA']) for id in range(1, 1003)])
+    service = ExportService()
+    try:
+        async with service.open('AA') as prepared:
+            contents = json.loads(os.pread(prepared.file.fileno(), prepared.size, 0))
+            assert [feature['properties']['@osm_id'] for feature in contents['features']] == [*range(1, 1001), 1002]
+    finally:
+        await service.close()
 
 
 @pytest.mark.asyncio
@@ -66,10 +83,13 @@ async def test_export_releases_database_snapshot_before_transfer(database):
     try:
         async with service.open('WORLD'), connection() as conn:
             assert (
-                await conn.fetchval("""
+                await conn.fetch_one(
+                    """
                     SELECT count(*) FROM pg_stat_activity
                     WHERE application_name='openaedmap' AND state='idle in transaction'
-                """)
+                    """,
+                    row=scalar(),
+                )
                 == 0
             )
     finally:
@@ -116,7 +136,7 @@ async def test_cancelling_last_export_reader_stops_database_work_and_releases_sl
                         SELECT EXISTS(SELECT FROM pg_stat_activity
                           WHERE application_name='openaedmap' AND wait_event_type='Lock')
                     """
-                    while not await observer.fetchval(blocked):  # noqa: ASYNC110 - server state has no notification API
+                    while not await observer.fetch_one(blocked, row=scalar()):  # noqa: ASYNC110 - server state has no notification API
                         await asyncio.sleep(0)
                 pending.cancel()
                 with pytest.raises(asyncio.CancelledError):

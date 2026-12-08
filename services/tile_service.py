@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import numpy as np
-from asyncpg import Record
+from gres import raw_sql, scalar
 from sentry_sdk import trace
 from sklearn.cluster import Birch
 
@@ -17,8 +17,8 @@ from services.byte_cache import byte_cache
 from utils import run_blocking
 
 _SQL = Path(__file__).parent.parent / 'sql'
-_AEDS = (_SQL / 'tile_aeds.sql').read_text()
-_COUNTRIES = (_SQL / 'tile_countries.sql').read_text()
+_AEDS = raw_sql((_SQL / 'tile_aeds.sql').read_text())
+_COUNTRIES = raw_sql((_SQL / 'tile_countries.sql').read_text())
 _EMPTY_AEDS = bytes.fromhex('1a150a0e646566696272696c6c61746f72732880207802')
 _EMPTY_COUNTRIES = bytes.fromhex('1a100a09636f756e74726965732880207802')
 _EMPTY_COUNTRY_TILE = _EMPTY_COUNTRIES + _EMPTY_AEDS
@@ -97,23 +97,25 @@ class TileService:
             raise ValueError('Tile coordinates are outside the map')
         if z <= TILE_COUNTRIES_MAX_Z:
             async with connection() as conn:
-                row = await conn.fetchrow(_COUNTRIES, z, x, y)
-                return (row['countries'] or _EMPTY_COUNTRIES) + (row['labels'] or _EMPTY_AEDS)
+                countries, labels = await conn.fetch_one(_COUNTRIES, (z, x, y), row=tuple)
+            return (countries or _EMPTY_COUNTRIES) + (labels or _EMPTY_AEDS)
         if z == TILE_MAX_Z:
             async with connection() as conn:
-                return await conn.fetchval(_AEDS, z, x, y, None, None, None, None, None) or _EMPTY_AEDS
+                content = await conn.fetch_one(_AEDS, (z, x, y, None, None, None, None, None), row=scalar(bytes | None))
+            return content or _EMPTY_AEDS
         async with _cluster_slot:
             async with connection() as conn:
-                rows = await conn.fetch('SELECT * FROM tile_locations($1, $2, $3)', z, x, y)
+                rows = await conn.fetch_all('SELECT * FROM tile_locations($1, $2, $3)', (z, x, y), row=_Location)
             features = await run_blocking(_cluster_locations, rows, z)
         if not features:
             return _EMPTY_AEDS
         async with connection() as conn:
-            return await conn.fetchval(_AEDS, z, x, y, *zip(*features, strict=True)) or _EMPTY_AEDS
+            columns = tuple(list(column) for column in zip(*features, strict=True))
+            content = await conn.fetch_one(_AEDS, (z, x, y, *columns), row=scalar(bytes | None))
+        return content or _EMPTY_AEDS
 
 
-def _cluster_locations(rows: Sequence[Record], z: int) -> list[_Feature]:
-    locations = [_Location(*row) for row in rows]
+def _cluster_locations(locations: Sequence[_Location], z: int) -> list[_Feature]:
     if not locations:
         return []
     if len(locations) == 1:
