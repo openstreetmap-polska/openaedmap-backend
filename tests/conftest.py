@@ -1,6 +1,8 @@
 # Fixture commands use the project development tools and fixture-owned paths.
 # ruff: noqa: S603, S607
 import subprocess
+import tempfile
+from pathlib import Path
 
 import pytest
 import pytest_asyncio
@@ -10,8 +12,8 @@ import pytest_asyncio
 def application_config(tmp_path_factory):
     root = tmp_path_factory.mktemp('backend')
     pgdata = root / 'postgres'
-    pgsocket = root / 'pgsocket'
-    pgsocket.mkdir()
+    # Unix socket paths are limited to 107 bytes; pytest's base directory can exceed that.
+    pgsocket = Path(tempfile.mkdtemp(prefix='openaedmap-pg-', dir='/tmp'))
     subprocess.run(
         ['initdb', '-D', str(pgdata), '--auth=trust', '--no-locale', '--encoding=UTF8', '--username=postgres'],
         check=True,
@@ -32,6 +34,7 @@ def application_config(tmp_path_factory):
             yield
     finally:
         subprocess.run(['pg_ctl', '-D', str(pgdata), '-m', 'immediate', '-w', 'stop'], check=True, capture_output=True)
+        pgsocket.rmdir()
 
 
 @pytest_asyncio.fixture(scope='session', loop_scope='session')

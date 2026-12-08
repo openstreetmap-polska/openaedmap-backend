@@ -9,7 +9,7 @@ dependencies = [
   "python-magic",
   "python-multipart",
   "scikit-learn",
-  "sentry-sdk[aiohttp,asyncpg,fastapi]",
+  "sentry-sdk[aiohttp,asyncpg,fastapi]<3",
   "starlette-compress",
   "supervisor",
   "tzfpy",
