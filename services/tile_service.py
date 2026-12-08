@@ -29,8 +29,6 @@ EMPTY_COUNTRY_TILE_PAYLOAD = Payload.constant(_EMPTY_COUNTRY_TILE, 'application/
 _cluster_slot = Semaphore(1)
 _ACCESS_TIERS = {'yes': 0, 'permissive': 1, 'customers': 2, '': 3, 'unknown': 3, 'private': 4, 'no': 5}
 _WGS84 = gm.Space(crs=4326)
-_PREDICT_COORDINATE_LIMIT = 1024  # Degrees; includes wrapped longitude from tile_locations.
-_PREDICT_SQUARED_GAP = 256 * np.finfo(np.float64).eps * _PREDICT_COORDINATE_LIMIT**2
 
 
 class _Location(NamedTuple):
@@ -144,35 +142,16 @@ def abbreviate_count(n: int) -> str:
 
 
 def _predict_clusters(model: Birch, positions: np.ndarray) -> np.ndarray:
-    """Assign 2D points to the fitted BIRCH leaves, preserving BIRCH's ties."""
+    """Assign 2D points to their nearest fitted BIRCH subcluster center."""
     centers = model.subcluster_centers_
     if len(centers) == 1:
         return np.zeros(len(positions), dtype=np.intp)
 
-    # Keep the original kernel for small scans, where building a tree and
-    # finding two neighbors can cost more than scanning all the centers.
+    # Keep the BLAS scan for small tiles, where building a tree costs more than scanning centers.
     if len(centers) < 64 or len(positions) * len(centers) < 2_000_000:
         return model.predict(positions)
-    if (
-        positions.dtype != np.float64
-        or centers.dtype != np.float64
-        or not all(
-            -_PREDICT_COORDINATE_LIMIT <= coords.min() <= coords.max() <= _PREDICT_COORDINATE_LIMIT
-            for coords in (positions, centers)
-        )
-    ):
-        return model.predict(positions)
-
-    distances, neighbors = KDTree(centers).query(positions, k=2)
-    # The tree uses coordinate differences but BIRCH uses squared norms and a
-    # dot product. Their binary64 errors (including box bounds and the sqrt
-    # round trip) are each well below 128 eps * max_coordinate**2 in 2D.
-    # Keep the original batch and tie behavior if the gap is not decisive.
-    nearest, runner_up = distances.T
-    if np.min(runner_up**2 - nearest**2) <= _PREDICT_SQUARED_GAP:
-        return model.predict(positions)
     # n_clusters=None gives one label, in order, per fitted center.
-    return neighbors[:, 0]
+    return KDTree(centers).query(positions, k=1, return_distance=False)[:, 0]
 
 
 def _cluster_locations(locations: Sequence[_Location], z: int) -> list[_Location | _Cluster]:
