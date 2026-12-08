@@ -88,7 +88,10 @@ async def test_export_readers_share_and_retain_artifact_until_revision_advances(
         async with service.open('WORLD') as fresh:
             assert first.file.closed
             assert not fresh.file.closed
-            assert os.fstat(fresh.file.fileno()).st_ino != first_ino
+            assert fresh is not first
+            assert fresh.file is not first.file
+            assert fresh.revision == first.revision + 1
+            assert fresh.etag != first.etag
     finally:
         await service.close()
     assert fresh.file.closed
