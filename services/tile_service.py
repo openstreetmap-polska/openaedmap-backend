@@ -4,6 +4,7 @@ from math import asinh, floor, pi, radians, tan
 from pathlib import Path
 from typing import NamedTuple
 
+import gometry as gm
 import numpy as np
 from gres import raw_sql, scalar
 from sentry_sdk import trace
@@ -26,6 +27,7 @@ EMPTY_AEDS_PAYLOAD = Payload.constant(_EMPTY_AEDS, 'application/vnd.mapbox-vecto
 EMPTY_COUNTRY_TILE_PAYLOAD = Payload.constant(_EMPTY_COUNTRY_TILE, 'application/vnd.mapbox-vector-tile')
 _cluster_slot = Semaphore(1)
 _ACCESS_TIERS = {'yes': 0, 'permissive': 1, 'customers': 2, '': 3, 'unknown': 3, 'private': 4, 'no': 5}
+_WGS84 = gm.Space(crs=4326)
 
 
 class _Location(NamedTuple):
@@ -35,9 +37,8 @@ class _Location(NamedTuple):
     lat: float
 
 
-class _Feature(NamedTuple):
-    node_id: int | None
-    point_count: int | None
+class _Cluster(NamedTuple):
+    point_count: int
     access: str
     lon: float
     lat: float
@@ -106,21 +107,47 @@ class TileService:
         async with _cluster_slot:
             async with connection() as conn:
                 rows = await conn.fetch_all('SELECT * FROM tile_locations($1, $2, $3)', (z, x, y), row=_Location)
-            features = await run_blocking(_cluster_locations, rows, z)
-        if not features:
-            return _EMPTY_AEDS
-        async with connection() as conn:
-            columns = tuple(list(column) for column in zip(*features, strict=True))
-            content = await conn.fetch_one(_AEDS, (z, x, y, *columns), row=scalar(bytes | None))
-        return content or _EMPTY_AEDS
+            return await run_blocking(_clustered_tile, rows, z, x, y)
 
 
-def _cluster_locations(locations: Sequence[_Location], z: int) -> list[_Feature]:
+def _clustered_tile(locations: Sequence[_Location], z: int, x: int, y: int) -> bytes:
+    features = _cluster_locations(locations, z)
+    if not features:
+        return _EMPTY_AEDS
+    points = gm.points([f.lon for f in features], [f.lat for f in features], space=_WGS84)
+    properties = [
+        {'node_id': f.id, 'access': f.access}
+        if isinstance(f, _Location)
+        else {
+            'point_count': f.point_count,
+            'point_count_abbreviated': abbreviate_count(f.point_count),
+            'access': f.access,
+        }
+        for f in features
+    ]
+    return gm.to_mvt(
+        gm.Features(points, properties=properties),
+        layer='defibrillators',
+        tile=gm.Tile(x=x, y=y, zoom=z),
+        buffer=2048,
+        clip=False,  # Keep the features already selected in the geographic buffer.
+    )
+
+
+def abbreviate_count(n: int) -> str:
+    """Format a cluster size as 999, 1.0k or 1.2m, matching the abbreviate_count SQL function."""
+    if n < 1000:
+        return str(n)
+    if n < 1_000_000:
+        return f'{n / 1000:.1f}k'
+    return f'{n / 1_000_000:.1f}m'
+
+
+def _cluster_locations(locations: Sequence[_Location], z: int) -> list[_Location | _Cluster]:
     if not locations:
         return []
     if len(locations) == 1:
-        item = locations[0]
-        return [_Feature(item.id, None, item.access, item.lon, item.lat)]
+        return [locations[0]]
 
     positions = np.asarray([(item.lon, item.lat) for item in locations])
     fit_positions = positions
@@ -133,13 +160,12 @@ def _cluster_locations(locations: Sequence[_Location], z: int) -> list[_Feature]
     for index, cluster in enumerate(model.predict(positions)):
         groups[cluster].append(index)
 
-    result = []
+    result: list[_Location | _Cluster] = []
     for group, center in zip(groups, model.subcluster_centers_, strict=True):
         if not group:
             continue
         if len(group) == 1:
-            item = locations[group[0]]
-            result.append(_Feature(item.id, None, item.access, item.lon, item.lat))
+            result.append(locations[group[0]])
         else:
             access = ''
             tier = float('inf')
@@ -150,5 +176,5 @@ def _cluster_locations(locations: Sequence[_Location], z: int) -> list[_Feature]
                     access, tier = candidate, candidate_tier
                     if tier == 0:
                         break
-            result.append(_Feature(None, len(group), access, float(center[0]), float(center[1])))
+            result.append(_Cluster(len(group), access, float(center[0]), float(center[1])))
     return result

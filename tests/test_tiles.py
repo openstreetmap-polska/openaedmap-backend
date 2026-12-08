@@ -55,6 +55,18 @@ async def test_nearby_points_form_a_natural_cluster_across_former_grid_boundarie
 
 
 @pytest.mark.asyncio
+async def test_clustered_tile_preserves_points_in_the_geographic_buffer(database):
+    from services.tile_service import TileService
+
+    # This point is selected by tile_locations' geographic buffer but is
+    # outside the northern edge of the buffered Web Mercator tile.
+    await seed_aeds([(11, 1, {'access': 'yes'}, -71.48, 43.11, [])])
+    features = mvt.decode(await TileService.get_tile(6, 18, 24))['defibrillators']['features']
+    assert [feature['properties'] for feature in features] == [{'node_id': 11, 'access': 'yes'}]
+    assert features[0]['geometry']['coordinates'][1] > 4096 + 2048
+
+
+@pytest.mark.asyncio
 async def test_native_encoding_preserves_natural_feature_draw_order(database):
     from db import connection
     from services.tile_service import _AEDS
@@ -130,8 +142,11 @@ async def test_country_tiles_keep_names_and_country_counts(database):
 @pytest.mark.parametrize(
     ('n', 'expected'), [(999, '999'), (1050, '1.1k'), (1150, '1.1k'), (1250, '1.2k'), (1000000, '1.0m')]
 )
-async def test_native_count_labels_preserve_binary_float_rounding(database, n, expected):
+async def test_count_labels_preserve_binary_float_rounding(database, n, expected):
     from db import connection
+    from services.tile_service import abbreviate_count
 
+    # Clustered tiles label in Python, country tiles in SQL; both must agree.
+    assert abbreviate_count(n) == expected
     async with connection() as conn:
         assert await conn.fetch_one('SELECT abbreviate_count($1)', (n,), row=scalar()) == expected

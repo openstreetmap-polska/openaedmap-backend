@@ -2,6 +2,7 @@
 dependencies = [
   "aiohttp",
   "fastapi",
+  "gometry",
   "gres",
   "h2corn",
   "numpy",
