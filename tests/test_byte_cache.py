@@ -1,4 +1,5 @@
 import asyncio
+import threading
 
 import pytest
 
@@ -238,3 +239,80 @@ async def test_failed_refresh_preserves_stale_body_only_within_its_age_limit(cap
     with pytest.raises(ConnectionError):
         await cache.get(key, build, ttl=60, stale=300)
     await cache.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_payload_compression_keeps_its_cache_slot(monkeypatch):
+    cache = ByteCache(max_jobs=1)
+    key = TileKey(10, 1, 2)
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    create = Payload.create
+
+    def compress(*args, **kwargs):
+        loop.call_soon_threadsafe(started.set)
+        release.wait()
+        return create(*args, **kwargs)
+
+    monkeypatch.setattr(Payload, 'create', staticmethod(compress))
+
+    async def build():
+        return await Payload.create_async(b'tile' * 100, 'application/vnd.mapbox-vector-tile')
+
+    reader = asyncio.create_task(cache.get(key, build, ttl=60))
+    try:
+        await started.wait()
+        reader.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reader
+        # Give the producer and its completion callback a turn to run.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert len(cache.active) == 1
+    finally:
+        release.set()
+        await cache.close()
+    assert key not in cache.entries
+    assert not cache.active
+
+
+@pytest.mark.asyncio
+async def test_cancelled_fill_hands_off_to_only_one_cold_key():
+    cache = ByteCache(max_jobs=1)
+    started, replacement_started = asyncio.Event(), asyncio.Event()
+    second_lookups = 0
+    second_key = TileKey(10, 3, 2)
+
+    class ObservedJobs(dict):
+        def get(self, key, default=None, /):
+            nonlocal second_lookups
+            second_lookups += key == second_key
+            return super().get(key, default)
+
+    cache.jobs = ObservedJobs()
+
+    async def hold(event):
+        event.set()
+        await asyncio.Future()
+
+    active = asyncio.create_task(cache.get(TileKey(10, 1, 2), lambda: hold(started), ttl=60))
+    await started.wait()
+    replacement = asyncio.create_task(cache.get(TileKey(10, 2, 2), lambda: hold(replacement_started), ttl=60))
+    second_started = asyncio.Event()
+    second = asyncio.create_task(cache.get(second_key, lambda: hold(second_started), ttl=60))
+    try:
+        async with asyncio.timeout(1):
+            await asyncio.sleep(0)
+            before = second_lookups
+            active.cancel()
+            await replacement_started.wait()
+            assert second_lookups == before  # A release must not make unrelated waiters retry.
+            assert not second_started.is_set()
+            replacement.cancel()
+            await second_started.wait()  # The next cancelled fill also frees exactly one slot.
+    finally:
+        for task in (active, replacement, second):
+            task.cancel()
+        await asyncio.gather(active, replacement, second, return_exceptions=True)
+        await cache.close()

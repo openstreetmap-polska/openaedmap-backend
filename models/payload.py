@@ -1,5 +1,4 @@
 import gzip
-from asyncio import to_thread
 from collections.abc import Mapping
 from compression import zstd
 from dataclasses import dataclass
@@ -8,6 +7,8 @@ from hashlib import blake2b
 from types import MappingProxyType
 
 import brotli
+
+from utils import run_blocking
 
 _EMPTY_ENCODED: Mapping[str, bytes] = MappingProxyType({})
 _PRECOMPRESS_MEDIA_TYPES = frozenset({
@@ -137,7 +138,7 @@ class Payload:
         *,
         etag_base: str | None = None,
     ) -> Payload:
-        return await to_thread(Payload.create, content, content_type, date, etag_base=etag_base)
+        return await run_blocking(Payload.create, content, content_type, date, etag_base=etag_base)
 
     @staticmethod
     def constant(content: bytes, content_type: str, *, etag_base: str | None = None) -> Payload:
