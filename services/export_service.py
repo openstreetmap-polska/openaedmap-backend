@@ -21,7 +21,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.types import Receive, Scope, Send
 
-from db import connection
+from db import pool
 from payload_response import is_not_modified, negotiate_encoding
 from utils import run_blocking
 
@@ -68,8 +68,7 @@ def _etag(country: str, revision: int, encoding: str | None = None) -> str:
 
 
 async def _revision() -> int:
-    async with connection() as conn:
-        return await conn.fetch_one('SELECT revision FROM map_revision', row=scalar(int))
+    return await pool().fetch_one('SELECT revision FROM map_revision', row=scalar(int))
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,13 +339,13 @@ class ExportService:
             date = datetime.now(UTC)
             try:
                 await run_blocking(writer.write, b'{"type":"FeatureCollection","features":[')
-                async with connection() as conn, conn.transaction(isolation='repeatable_read', read_only=True):
-                    revision = await conn.fetch_one('SELECT revision FROM map_revision', row=scalar(int))
+                async with pool().transaction(isolation='repeatable_read', read_only=True) as tx:
+                    revision = await tx.fetch_one('SELECT revision FROM map_revision', row=scalar(int))
                     if country == 'WORLD':
                         last_id = 0
                         first = True
                         while True:
-                            batch = await conn.fetch_one(_WORLD_QUERY, (last_id,), row=_ExportBatch)
+                            batch = await tx.fetch_one(_WORLD_QUERY, (last_id,), row=_ExportBatch)
                             if (page := batch.page()) is None:
                                 break
                             last_id, content = page
@@ -356,7 +355,7 @@ class ExportService:
                         # The country predicate is evaluated once per snapshot rather
                         # than once per keyset page. Fetch one compressor-input page
                         # at a time; the portal closes before sending the artifact.
-                        async with conn.stream(_COUNTRY_QUERY, (country,), row=scalar(bytes), fetch_size=1) as pages:
+                        async with tx.stream(_COUNTRY_QUERY, (country,), row=scalar(bytes), fetch_size=1) as pages:
                             first = True
                             async for content in pages:
                                 await run_blocking(writer.write, content if first else b',' + content)

@@ -25,8 +25,8 @@ async def open_database() -> None:
     await pool.open()
     try:
         schema = raw_sql(Path(__file__).with_name('schema.sql').read_text())
-        async with pool.connection() as conn, conn.transaction():
-            await conn.execute(schema)
+        async with pool.transaction() as tx:
+            await tx.execute(schema)
     except BaseException:
         await pool.aclose()
         raise
@@ -40,11 +40,15 @@ async def close_database() -> None:
         _pool = None
 
 
-@asynccontextmanager
-async def connection() -> AsyncGenerator[Connection]:
+def pool() -> Pool:
     if _pool is None:
         raise RuntimeError('Database has not been opened')
-    async with _pool.connection() as conn:
+    return _pool
+
+
+@asynccontextmanager
+async def connection() -> AsyncGenerator[Connection]:
+    async with pool().connection() as conn:
         yield conn
 
 

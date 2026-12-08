@@ -1,9 +1,11 @@
 from dataclasses import dataclass
 
+from gres import PgPoint
+
 
 @dataclass(frozen=True, slots=True)
 class MapChange:
-    before: tuple[float, float] | None
-    after: tuple[float, float] | None
+    before: PgPoint | None
+    after: PgPoint | None
     render_changed: bool
     counts_changed: bool

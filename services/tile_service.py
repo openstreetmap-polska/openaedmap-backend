@@ -12,7 +12,7 @@ from sklearn.cluster import Birch
 from sklearn.neighbors import KDTree
 
 from config import TILE_COUNTRIES_MAX_Z, TILE_MAX_Z, TILE_MIN_Z
-from db import connection
+from db import pool
 from models.map_change import MapChange
 from models.payload import CountryNamesKey, Payload, TileKey
 from services.byte_cache import byte_cache
@@ -100,16 +100,13 @@ class TileService:
         if not TILE_MIN_Z <= z <= TILE_MAX_Z or not 0 <= x < 2**z or not 0 <= y < 2**z:
             raise ValueError('Tile coordinates are outside the map')
         if z <= TILE_COUNTRIES_MAX_Z:
-            async with connection() as conn:
-                countries, labels = await conn.fetch_one(_COUNTRIES, (z, x, y), row=tuple)
+            countries, labels = await pool().fetch_one(_COUNTRIES, (z, x, y), row=tuple)
             return (countries or _EMPTY_COUNTRIES) + (labels or _EMPTY_AEDS)
         if z == TILE_MAX_Z:
-            async with connection() as conn:
-                content = await conn.fetch_one(_AEDS, (z, x, y, None, None, None, None, None), row=scalar(bytes | None))
+            content = await pool().fetch_one(_AEDS, (z, x, y, None, None, None, None, None), row=scalar(bytes | None))
             return content or _EMPTY_AEDS
         async with _cluster_slot:
-            async with connection() as conn:
-                rows = await conn.fetch_all('SELECT * FROM tile_locations($1, $2, $3)', (z, x, y), row=_Location)
+            rows = await pool().fetch_all(t'SELECT * FROM tile_locations({z}, {x}, {y})', row=_Location)
             return await run_blocking(_clustered_tile, rows, z, x, y)
 
 

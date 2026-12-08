@@ -5,11 +5,11 @@ from pathlib import Path
 from time import time
 from typing import NoReturn
 
-from gres import Connection, PgPoint, raw_sql, scalar
+from gres import Connection, raw_sql, scalar
 from sentry_sdk import start_transaction, trace
 
 from config import AED_UPDATE_DELAY, PLANET_REPLICA_URL
-from db import connection, publication
+from db import pool, publication
 from models.aed import AED, ConflictingNodeVersionError, NodeChange
 from models.map_change import MapChange
 from overpass import query_overpass
@@ -36,13 +36,11 @@ class AEDService:
     @staticmethod
     @trace
     async def get_by_id(id: int) -> AED | None:
-        async with connection() as conn:
-            return await conn.fetch_optional(
-                'SELECT id, version, tags, ST_X(position) AS lon, ST_Y(position) AS lat '
-                'FROM aed WHERE id = $1 AND tags IS NOT NULL',
-                (id,),
-                row=AED,
-            )
+        return await pool().fetch_optional(
+            t'SELECT id, version, tags, ST_X(position) AS lon, ST_Y(position) AS lat '
+            t'FROM aed WHERE id = {id} AND tags IS NOT NULL',
+            row=AED,
+        )
 
     @staticmethod
     async def publish(batch: ReplicationBatch, expected_sequence: int) -> bool:
@@ -103,15 +101,7 @@ async def _apply_changes(conn: Connection, changes: Iterable[NodeChange], *, det
     )
     if conflict is not None:
         raise ConflictingNodeVersionError(f'Conflicting committed node version: {conflict}')
-    rows = await conn.fetch_all(_APPLY, (details,), row=tuple)
-    return [
-        MapChange(_lon_lat(before), _lon_lat(after), render_changed, counts_changed)
-        for before, after, render_changed, counts_changed in rows
-    ]
-
-
-def _lon_lat(point: PgPoint | None) -> tuple[float, float] | None:
-    return None if point is None else (point.x, point.y)
+    return await conn.fetch_all(_APPLY, (details,), row=MapChange)
 
 
 @retry_exponential(None, start=4)
@@ -168,8 +158,7 @@ async def _update_db_snapshot() -> None:
             },
         )
         await conn.execute('ANALYZE aed')
-    async with connection() as conn:
-        await conn.execute('VACUUM (ANALYZE) aed')
+    await pool().execute('VACUUM (ANALYZE) aed')
     logging.info('Published AED baseline at sequence %d', sequence)
 
 

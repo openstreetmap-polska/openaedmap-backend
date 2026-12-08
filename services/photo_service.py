@@ -11,7 +11,7 @@ from PIL import Image, ImageOps
 from sentry_sdk import add_attachment, trace
 
 from config import IMAGE_LIMIT_PIXELS, IMAGE_MAX_FILE_SIZE, PHOTOS_DIR
-from db import connection
+from db import pool
 from models.photo import Photo
 from utils import run_blocking
 
@@ -22,10 +22,9 @@ class PhotoService:
     @staticmethod
     @trace
     async def get_by_id(id: str, *, check_file: bool = True) -> Photo | None:
-        async with connection() as conn:
-            photo = await conn.fetch_optional(
-                'SELECT id, node_id, user_id, created_at FROM photo WHERE id = $1', (id,), row=Photo
-            )
+        photo = await pool().fetch_optional(
+            t'SELECT id, node_id, user_id, created_at FROM photo WHERE id = {id}', row=Photo
+        )
 
         if photo is None:
             return None
@@ -42,12 +41,10 @@ class PhotoService:
             await run_blocking(_publish_file, node_id, user_id, id, file)
             # The durable file precedes its row. An uncertain DB commit may leave
             # a recoverable file, but must never leave a row pointing to lost bytes.
-            async with connection() as conn:
-                return await conn.fetch_one(
-                    'INSERT INTO photo (id, node_id, user_id) VALUES ($1, $2, $3) RETURNING *',
-                    (id, node_id, user_id),
-                    row=Photo,
-                )
+            return await pool().fetch_one(
+                t'INSERT INTO photo (id, node_id, user_id) VALUES ({id}, {node_id}, {user_id}) RETURNING *',
+                row=Photo,
+            )
 
 
 def _publish_file(node_id: int, user_id: int, id: str, file: UploadFile) -> None:

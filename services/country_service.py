@@ -12,7 +12,7 @@ from sentry_sdk import start_transaction, trace
 
 from config import COUNTRY_UPDATE_DELAY
 from country_code_assigner import CountryCodeAssigner
-from db import connection, publication
+from db import pool, publication
 from models.country import CountrySummary
 from models.osm_country import OSMCountry
 from models.payload import CountryGeometriesKey, CountryNamesKey, Payload
@@ -52,28 +52,24 @@ class CountryService:
     @staticmethod
     @trace
     async def exists(code: str) -> bool:
-        async with connection() as conn:
-            return await conn.fetch_one(
-                'SELECT EXISTS(SELECT 1 FROM country WHERE code = $1)', (code,), row=scalar(bool)
-            )
+        return await pool().fetch_one(t'SELECT EXISTS(SELECT 1 FROM country WHERE code = {code})', row=scalar(bool))
 
     @staticmethod
     @trace
     async def get_names() -> list[CountrySummary]:
         global _known_languages
-        async with connection() as conn:
-            countries = await conn.fetch_all(
-                """
-                SELECT code, names, feature_count FROM (
-                    SELECT code, names, coalesce(feature_count, 0) AS feature_count, false AS world
-                    FROM country LEFT JOIN country_count USING (code)
-                    UNION ALL
-                    SELECT 'WORLD', '{"default":"World"}', feature_count, true FROM map_revision
-                ) summaries
-                ORDER BY world, code
-                """,
-                row=CountrySummary,
-            )
+        countries = await pool().fetch_all(
+            """
+            SELECT code, names, feature_count FROM (
+                SELECT code, names, coalesce(feature_count, 0) AS feature_count, false AS world
+                FROM country LEFT JOIN country_count USING (code)
+                UNION ALL
+                SELECT 'WORLD', '{"default":"World"}', feature_count, true FROM map_revision
+            ) summaries
+            ORDER BY world, code
+            """,
+            row=CountrySummary,
+        )
         languages: set[str] = set()
         for country in countries:
             languages.update(key for key in country.names if key != 'default')
@@ -103,22 +99,21 @@ class CountryService:
     @trace
     async def get_geometries_payload() -> Payload:
         async def build() -> Payload:
-            async with connection() as conn, conn.transaction(isolation='repeatable_read', read_only=True):
-                country_revision = await conn.fetch_one('SELECT country_revision FROM map_revision', row=scalar(int))
-                fingerprint = await conn.fetch_optional(
+            async with pool().transaction(isolation='repeatable_read', read_only=True) as tx:
+                country_revision = await tx.fetch_one('SELECT country_revision FROM map_revision', row=scalar(int))
+                fingerprint = await tx.fetch_optional(
                     "SELECT data->>'fingerprint' FROM state WHERE key = 'country'", row=scalar(str | None)
                 )
-                rows = await conn.fetch_all(
-                    """
+                rows = await tx.fetch_all(
+                    t"""
                     SELECT
                         code,
                         names->>'default' AS default_name,
-                        ST_AsGeoJSON(ST_SimplifyPreserveTopology(geometry, $1), 2) AS border_geojson,
+                        ST_AsGeoJSON(ST_SimplifyPreserveTopology(geometry, {_GEOMETRIES_SIMPLIFY_TOLERANCE}), 2) AS border_geojson,
                         ST_AsGeoJSON(label_position, 4) AS label_geojson
                     FROM country
                     ORDER BY code
                     """,
-                    (_GEOMETRIES_SIMPLIFY_TOLERANCE,),
                     row=tuple,
                 )
             return await to_thread(_build_geometries_payload, rows, country_revision, fingerprint)

@@ -1,22 +1,19 @@
-from gres import Connection, scalar
+from gres import Connection, Pool, scalar
 
-from db import connection
+from db import pool
 
 
 class StateService:
     @staticmethod
     async def get(key: str) -> dict | None:
-        async with connection() as conn:
-            return await conn.fetch_optional('SELECT data FROM state WHERE key = $1', (key,), row=scalar(dict))
+        return await pool().fetch_optional(t'SELECT data FROM state WHERE key = {key}', row=scalar(dict))
 
     @staticmethod
     async def set(key: str, data: dict) -> None:
-        async with connection() as conn:
-            await set_state(conn, key, data)
+        await set_state(pool(), key, data)
 
 
-async def set_state(conn: Connection, key: str, data: dict) -> None:
-    await conn.execute(
-        'INSERT INTO state VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data',
-        (key, data),
+async def set_state(db: Connection | Pool, key: str, data: dict) -> None:
+    await db.execute(
+        t'INSERT INTO state VALUES ({key}, {data}) ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data',
     )
