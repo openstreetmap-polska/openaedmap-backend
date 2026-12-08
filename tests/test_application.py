@@ -110,6 +110,32 @@ async def test_node_endpoint_timezone_etag_304_and_404_caching(database):
 
 
 @pytest.mark.asyncio
+async def test_tile_route_fast_path_matches_the_validated_route(database):
+    from main import app
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
+        plain = await client.get('/api/v1/tile/4/0/0.mvt')
+        padded = await client.get('/api/v1/tile/04/0/0.mvt')
+        low_zoom = await client.get('/api/v1/tile/2/0/0.mvt')
+        off_map = await client.get('/api/v1/tile/4/16/0.mvt')
+        not_numeric = await client.get('/api/v1/tile/4/a/0.mvt')
+        not_ascii = await client.get('/api/v1/tile/4/\u0661/0.mvt')
+
+    assert plain.status_code == padded.status_code == 200
+    assert plain.content == padded.content
+    assert plain.headers['cache-control'] == padded.headers['cache-control']
+    # Inputs the direct path declines keep FastAPI's validation responses.
+    assert low_zoom.status_code == 422
+    assert low_zoom.json()['detail'][0]['loc'] == ['path', 'z']
+    assert off_map.status_code == 422
+    assert off_map.json() == {'detail': 'Tile coordinates are outside the map'}
+    assert not_numeric.status_code == 422
+    assert not_numeric.json()['detail'][0]['loc'] == ['path', 'x']
+    assert not_ascii.status_code == 422
+    assert not_ascii.json()['detail'][0]['loc'] == ['path', 'x']
+
+
+@pytest.mark.asyncio
 async def test_tile_zoom_tier_cache_control_and_empty_tile_payload_reuse(database):
     from main import app
     from models.payload import TileKey

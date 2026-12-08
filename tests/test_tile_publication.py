@@ -10,7 +10,7 @@ from tests.data import seed_aeds
 
 @pytest.mark.asyncio
 async def test_committed_moves_access_edits_and_removal_refresh_buffered_high_zoom_tiles(database):
-    from api.v1.tile import router
+    from api.v1.tile import add_route
     from config import PLANET_REPLICA_URL
     from models.aed import AED, RemovedNode
     from planet_diffs import ReplicationBatch
@@ -21,7 +21,7 @@ async def test_committed_moves_access_edits_and_removal_refresh_buffered_high_zo
     await seed_aeds([(8701, 1, {'access': 'yes'}, -0.001, -0.001, [])])
     await StateService.set('aed', {'feed': PLANET_REPLICA_URL, 'sequence': 50, 'update_timestamp': 1})
     app = FastAPI()
-    app.include_router(router, prefix='/api/v1')
+    add_route(app)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
         own = '/api/v1/tile/16/32767/32768.mvt'
         adjacent = '/api/v1/tile/16/32768/32768.mvt'
@@ -58,7 +58,7 @@ async def test_committed_moves_access_edits_and_removal_refresh_buffered_high_zo
 
 @pytest.mark.asyncio
 async def test_non_render_edits_preserve_tile_payload_and_validator(database):
-    from api.v1.tile import router
+    from api.v1.tile import add_route
     from config import PLANET_REPLICA_URL
     from models.aed import AED
     from models.payload import TileKey
@@ -70,7 +70,7 @@ async def test_non_render_edits_preserve_tile_payload_and_validator(database):
     await seed_aeds([(8702, 1, {'name': 'First'}, 0.001, -0.001, [])])
     await StateService.set('aed', {'feed': PLANET_REPLICA_URL, 'sequence': 60, 'update_timestamp': 1})
     app = FastAPI()
-    app.include_router(router, prefix='/api/v1')
+    add_route(app)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
         path = '/api/v1/tile/16/32768/32768.mvt'
         before = await client.get(path)

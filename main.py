@@ -61,5 +61,6 @@ app.add_middleware(
     max_age=int(timedelta(days=1).total_seconds()),
 )
 app.add_middleware(VersionMiddleware)
-for router in (countries.router, node.router, photos.router, tile.router):
+tile.add_route(app)
+for router in (countries.router, node.router, photos.router):
     app.include_router(router, prefix='/api/v1')
