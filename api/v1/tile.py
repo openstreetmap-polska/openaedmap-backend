@@ -3,7 +3,7 @@ from typing import Annotated, Any
 
 from fastapi import FastAPI, HTTPException, Path, Request
 from fastapi.routing import APIRoute
-from sentry_sdk import get_isolation_scope
+from sentry_sdk import get_current_scope
 from starlette.responses import Response
 
 from config import (
@@ -90,7 +90,7 @@ class TileAPIRoute(APIRoute):
             ):
                 z, x, y = int(z_text), int(x_text), int(y_text)
                 if TILE_MIN_Z <= z <= TILE_MAX_Z and max(x, y) < 1 << z:
-                    get_isolation_scope().set_transaction_name(transaction_name, source='route')
+                    get_current_scope().set_transaction_name(transaction_name, source='route')
                     return await get_tile(request, z, x, y)
             return await standard(request)
 

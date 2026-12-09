@@ -193,3 +193,22 @@ async def test_temporary_database_failure_returns_retryable_503(monkeypatch, fai
     assert response.status_code == 503
     assert response.headers['retry-after'] == '1'
     assert 'cache-control' not in response.headers
+
+
+@pytest.mark.asyncio
+async def test_tile_fast_path_sets_sentry_route_transaction_name(database):
+    import sentry_sdk
+    from sentry_sdk.tracing import Transaction
+
+    from main import app
+
+    with (
+        sentry_sdk.new_scope(),
+        sentry_sdk.start_transaction(name='http://test/api/v1/tile/15/0/0.mvt', source='url') as transaction,
+    ):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
+            response = await client.get('/api/v1/tile/15/0/0.mvt')
+        assert response.status_code == 200
+        assert isinstance(transaction, Transaction)
+        assert transaction.name == '/api/v1/tile/{z}/{x}/{y}.mvt'
+        assert transaction.source == 'route'
