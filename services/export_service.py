@@ -272,11 +272,11 @@ class ExportService:
 
         job = self.jobs.get(key)
         if job is None:
-            if len(self.active) >= 4:
+            if len(self.active) >= 16:
                 raise HTTPException(503, 'Export capacity is busy', headers={'Retry-After': '5'})
             job = self.jobs[key] = _Export(self, country)
             self.active.add(job)
-        if job.readers >= 64:
+        if job.readers >= 256:
             raise HTTPException(503, 'Export capacity is busy', headers={'Retry-After': '5'})
         job.readers += 1
         try:

@@ -12,11 +12,11 @@ from fastapi import HTTPException
 from config import IMAGE_CACHE_BYTES, RESPONSE_CACHE_BYTES
 from models.payload import CacheKey, Payload
 
-# #390's 1440 x 900 workloads had up to 12 tiles per viewport (21 total
-# with a one-screen pan) and a 2.14 s worst cold z6-12 viewport. Leave
-# room for overlapping viewports and slower cold fills.
-_MAX_WAITERS = 128
-_WAIT_TIMEOUT_SECONDS = 5.0
+# Rapid multi-level zoom/pan bursts from a single browser can exceed 128
+# in-flight tile requests across intermediate zoom levels; keep generous
+# headroom for this dedicated host while still bounding runaway queues.
+_MAX_WAITERS = 1024
+_WAIT_TIMEOUT_SECONDS = 15.0
 
 
 def _busy() -> HTTPException:
@@ -44,8 +44,8 @@ class ByteCache:
         self,
         *,
         max_bytes: int = RESPONSE_CACHE_BYTES,
-        max_jobs: int = 16,
-        max_readers: int = 64,
+        max_jobs: int = 32,
+        max_readers: int = 256,
         max_waiters: int = _MAX_WAITERS,
         wait_timeout: float = _WAIT_TIMEOUT_SECONDS,
         clock: Callable[[], float] = monotonic,

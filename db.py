@@ -16,7 +16,7 @@ async def open_database() -> None:
     pool = Pool(
         POSTGRES_URL,
         min_size=1,
-        max_size=6,
+        max_size=16,
         operation_timeout=120,
         application_name='openaedmap',
         tracer_provider=SentryGresProvider() if get_client().is_active() else None,

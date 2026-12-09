@@ -4,6 +4,7 @@ from logging.config import dictConfig
 from pathlib import Path
 
 import sentry_sdk
+from h2corn import SendAfterCloseError
 
 from version import VERSION
 
@@ -16,8 +17,8 @@ ENVIRONMENT = os.getenv('ENVIRONMENT')
 LOG_LEVEL = 'DEBUG'
 
 POSTGRES_URL = 'postgresql://postgres@/postgres?host=/tmp/openaedmap-postgres'
-RESPONSE_CACHE_BYTES = int(os.getenv('RESPONSE_CACHE_BYTES', str(32 * 1024 * 1024)))
-IMAGE_CACHE_BYTES = int(os.getenv('IMAGE_CACHE_BYTES', str(16 * 1024 * 1024)))
+RESPONSE_CACHE_BYTES = int(os.getenv('RESPONSE_CACHE_BYTES', str(128 * 1024 * 1024)))
+IMAGE_CACHE_BYTES = int(os.getenv('IMAGE_CACHE_BYTES', str(64 * 1024 * 1024)))
 
 DEFAULT_CACHE_MAX_AGE = timedelta(minutes=1)
 
@@ -107,4 +108,5 @@ if SENTRY_DSN := os.getenv('SENTRY_DSN'):
         traces_sampler=_traces_sampler,
         trace_propagation_targets=None,
         profiles_sample_rate=0.2,
+        ignore_errors=[SendAfterCloseError],
     )
