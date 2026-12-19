@@ -23,19 +23,21 @@ defaults:
 jobs:
   check:
     name: Check and build
+    if: github.event_name != 'push'
+    cache-mode: read
     runs-on: ubuntu-latest
 
-    concurrency:
+    concurrency: &check-concurrency
       group: check-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: true
 
-    env:
+    env: &check-env
       NIX_BUILD_SHELL: /bin/bash
       SENTRY_RELEASE: ${{ github.sha }}
       TAG: ${{ inputs.tag || 'dev' }}
       UV_LOCKED: "true"
 
-    steps:
+    steps: &check-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -88,10 +90,23 @@ jobs:
           name: test-results
           path: test-results.xml
 
+  # Only main pushes warm the optimized Python cache. Manual builds reuse it.
+  check-main:
+    name: Check and build main
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency: *check-concurrency
+    env: *check-env
+    steps: *check-steps
+
   deploy:
     name: Deploy tested image
-    needs: check
-    if: github.event_name != 'pull_request'
+    needs: [check, check-main]
+    if: >-
+      ${{ !cancelled() &&
+      ((github.event_name == 'push' && needs.check-main.result == 'success') ||
+      (github.event_name == 'workflow_dispatch' && needs.check.result == 'success')) }}
+    cache-mode: none
     runs-on: ubuntu-latest
 
     concurrency:
