@@ -213,3 +213,18 @@ async def test_unchanged_export_validates_and_serves_precompressed_variants_with
     assert cached_gzip.json()['features'][0]['properties']['@osm_id'] == 3103
     assert cached_br.headers['etag'] != first_zstd.headers['etag']
     assert cached_gzip.headers['etag'] != cached_br.headers['etag']
+
+
+@pytest.mark.asyncio
+async def test_busy_export_sends_retry_response_without_raising(database, monkeypatch):
+    from services.export_service import GeoJSONResponse, exports
+    from tests.asgi_helpers import body, request
+
+    # Simulate the in-flight preparation slots being full without starting jobs.
+    with monkeypatch.context() as patch:
+        patch.setattr(exports, 'active', set(range(16)))
+        messages = await request(GeoJSONResponse('WORLD'))
+
+    assert messages[0]['status'] == 503
+    assert (b'retry-after', b'5') in messages[0]['headers']
+    assert json.loads(body(messages)) == {'detail': 'Export capacity is busy'}

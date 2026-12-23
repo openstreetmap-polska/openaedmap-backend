@@ -4,7 +4,7 @@ from asyncio import CancelledError, Semaphore, Task, create_task, gather, shield
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, Mapping
 from compression import zstd
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import format_datetime
@@ -15,13 +15,13 @@ from types import MappingProxyType
 from typing import BinaryIO
 
 import brotli
-from fastapi import HTTPException
 from gres import raw_sql, scalar
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.types import Receive, Scope, Send
 
 from db import pool
+from json_response import JSONResponseUTF8
 from payload_response import is_not_modified, negotiate_encoding
 from utils import run_blocking
 
@@ -191,6 +191,10 @@ def _close_all(exports_to_close: list[PreparedExport]) -> None:
             item.close()
 
 
+class ExportCapacityBusyError(Exception):
+    """Export admission rejected the request before allocating a reader."""
+
+
 class ExportService:
     def __init__(
         self,
@@ -273,11 +277,11 @@ class ExportService:
         job = self.jobs.get(key)
         if job is None:
             if len(self.active) >= 16:
-                raise HTTPException(503, 'Export capacity is busy', headers={'Retry-After': '5'})
+                raise ExportCapacityBusyError
             job = self.jobs[key] = _Export(self, country)
             self.active.add(job)
         if job.readers >= 256:
-            raise HTTPException(503, 'Export capacity is busy', headers={'Retry-After': '5'})
+            raise ExportCapacityBusyError
         job.readers += 1
         try:
             prepared = await shield(job.task)
@@ -401,7 +405,13 @@ class GeoJSONResponse(Response):
             self.status_code = 304
             await super().__call__(scope, receive, send)
             return
-        async with exports.open(self.country) as prepared:
+        async with AsyncExitStack() as stack:
+            try:
+                prepared = await stack.enter_async_context(exports.open(self.country))
+            except ExportCapacityBusyError:
+                response = JSONResponseUTF8({'detail': 'Export capacity is busy'}, 503, headers={'Retry-After': '5'})
+                await response(scope, receive, send)
+                return
             file, size, selected_encoding = prepared.variant(encoding)
             self.headers['ETag'] = prepared.etag_for(selected_encoding)
             self.headers['Vary'] = 'Accept-Encoding'
